@@ -217,7 +217,7 @@ def eval_random_live(
     num_maps: int = 15,
     seed: int | None = None,
     show_window: bool = True,
-    delay_ms: int = 95,
+    delay_ms: int = 150,
 ) -> None:
     """Evaluate submission/agent.py across N unseen random maps with a live gameplay + spatial grid window."""
     import math
@@ -226,13 +226,15 @@ def eval_random_live(
     if seed is None:
         seed = random.SystemRandom().randint(1, 2**30)
     print(f"Generating {num_maps} fresh random maps (seed={seed})...", flush=True)
+    print(f"  (Re-run with --seed {seed} to replay these exact maps)", flush=True)
 
     tiers = [((i * 4) // num_maps) + 1 for i in range(num_maps)]
     grids = {}
     for i, tier in enumerate(tiers):
-        rng = random.Random(seed + i * 211)
+        rng = random.Random(seed + i * 7919)  # large prime stride for more map diversity
         grids[f"MAP{i + 1:02d}"] = generate_tier_map(tier, rng)
-    wad_path = "/tmp/random_15.wad"
+    # Include seed in WAD path so each run gets its own file (no cross-run cache)
+    wad_path = f"/tmp/doom_eval_{seed}.wad"
     write_grid_wad(wad_path, grids)
 
     probe = make_env(wad_path, "MAP01", episode_ticks=200, render_buffers=False)

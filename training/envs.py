@@ -230,7 +230,7 @@ class ShapedDoomWorkerEnv:
             hd = obs_before["rays"]["distance"]
             near_door = bool(np.any(((ht == 2) | (ht == 3)) & (hd < 0.09)))
             if not near_door:
-                reward -= 0.025
+                reward -= 0.04  # was 0.025: stronger USE-spam discouragement
 
         # Discourage blind wall-shooting, pointless weapon switching, backward wandering, and turn jitter
         enemy_in_fov = False
@@ -239,17 +239,17 @@ class ShapedDoomWorkerEnv:
             et = obs_before["visible_entities"]["entity_type"][em]
             enemy_in_fov = bool(np.any(((et >= 1) & (et <= 3)) | (et == 10)))
             if action[6] == 1 and not enemy_in_fov:
-                reward -= 0.015
+                reward -= 0.02   # was 0.015
             if action[8] == 1 and obs_before["vitals"][3] > 0:
                 reward -= 0.02
             # Only penalise BACK when no enemy seen AND health is above 50 (allow tactical retreat)
             cur_hp_before = float(obs_before["vitals"][0]) * 200.0  # vitals[0] normalised 0-1 over ~200hp range
             if not enemy_in_fov and action[1] == 1 and cur_hp_before > 50.0:
-                reward -= 0.015
+                reward -= 0.02   # was 0.015
 
         turn_now = 1 if (action[4] == 1 and action[5] == 0) else (-1 if (action[5] == 1 and action[4] == 0) else 0)
         if not enemy_in_fov and turn_now != 0 and turn_now == -self._prev_turn:
-            reward -= 0.015  # softened from -0.025
+            reward -= 0.02  # was 0.015: stronger turn-oscillation discouragement
         self._prev_turn = turn_now
 
         # Combat: kills & damage dealt & damage taken
@@ -273,7 +273,7 @@ class ShapedDoomWorkerEnv:
         # Idling / spinning-in-place penalty (always applies regardless of ATTACK)
         moved = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
         if moved < 4.0:
-            reward -= 0.025
+            reward -= 0.04  # was 0.025: stronger idle discouragement → fewer wasted steps
 
         # --- FIX 3: Stronger BFS exit-seeking (0.22→0.40 weight) ---
         # BFS now guides toward the active subgoal (key if needed, else exit),
