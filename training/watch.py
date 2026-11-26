@@ -13,9 +13,11 @@ import numpy as np
 import torch
 
 from doom_env import make_env
+from doom_env.sensors import PLAYER_HEIGHT
+from submission.agent import DoomAgent
 from training.envs import _extract_compact_obs
 from training.eval import load_model_from_checkpoint
-from training.mapgen import build_map_pack
+from training.mapgen import build_map_pack, generate_tier_map, write_grid_wad
 from training.ppo import obs_numpy_to_torch
 
 
@@ -212,6 +214,133 @@ def serve_live(
         env.close()
 
 
+def eval_random_live(
+    num_maps: int = 15,
+    seed: int = 54321,
+    show_window: bool = True,
+    delay_ms: int = 15,
+) -> None:
+    """Evaluate submission/agent.py across N unseen random maps with a live gameplay + spatial grid window."""
+    import math
+    import random
+
+    tiers = [((i * 4) // num_maps) + 1 for i in range(num_maps)]
+    grids = {}
+    for i, tier in enumerate(tiers):
+        rng = random.Random(seed + i * 211)
+        grids[f"MAP{i + 1:02d}"] = generate_tier_map(tier, rng)
+    wad_path = "/tmp/random_15.wad"
+    write_grid_wad(wad_path, grids)
+
+    probe = make_env(wad_path, "MAP01", episode_ticks=200, render_buffers=False)
+    agent = DoomAgent(probe.observation_space, probe.action_space, "cpu")
+    probe.close()
+
+    win_name = f"RayMem-Net Live Gameplay ({num_maps} Random Maps)"
+    if show_window:
+        cv2.namedWindow(win_name, cv2.WINDOW_AUTOSIZE)
+
+    results = []
+    aborted = False
+    for i, tier in enumerate(tiers):
+        if aborted:
+            break
+        mname = f"MAP{i + 1:02d}"
+        ticks = 1400 if tier == 1 else (2100 if tier == 2 else (2800 if tier == 3 else 3500))
+        env = make_env(wad_path, mname, episode_ticks=ticks, render_buffers=True)
+        obs, _ = env.reset(seed=seed + i)
+        agent.reset()
+        st0 = env.privileged_state()
+        dl0 = st0["door_lock"] if st0["door_lock"] is not None else []
+        opened = {sid for sid, lock in enumerate(dl0) if lock >= 0 and st0["sector_ceiling"][sid] >= PLAYER_HEIGHT}
+        cells = {(int(math.floor(st0["x"] / 64.0)), int(math.floor(st0["y"] / 64.0)))}
+        doors = ldoors = steps = 0
+        lat = []
+
+        while True:
+            t0 = time.perf_counter()
+            action = agent.act(obs)
+            lat.append((time.perf_counter() - t0) * 1000.0)
+            st = env.privileged_state()
+
+            if show_window:
+                frame = _render_frame(
+                    obs["rgb"],
+                    agent._state,
+                    st,
+                    steps,
+                    0.0,
+                    tag=f"[{i + 1}/{num_maps} T{tier}] ",
+                )
+                cv2.imshow(win_name, frame)
+                key = cv2.waitKey(delay_ms) & 0xFF
+                if key == 27:  # Esc
+                    aborted = True
+                    break
+                if key == ord("n"):  # skip to next map
+                    break
+
+            obs, _, term, trunc, _ = env.step(action)
+            steps += 1
+            st_after = env.privileged_state()
+            cells.add((int(math.floor(st_after["x"] / 64.0)), int(math.floor(st_after["y"] / 64.0))))
+            dl = st_after["door_lock"] if st_after["door_lock"] is not None else []
+            for sid, lock in enumerate(dl):
+                if lock >= 0 and sid not in opened and st_after["sector_ceiling"][sid] >= PLAYER_HEIGHT:
+                    opened.add(sid)
+                    if lock > 0:
+                        ldoors += 1
+                    else:
+                        doors += 1
+            if term or trunc:
+                break
+
+        st_end = env.privileged_state()
+        env.close()
+        outcome = "EXIT" if st_end["exit_reached"] else ("DEAD" if st_end["dead"] else "TIMEOUT")
+        rec = {
+            "map": f"{mname}(T{tier})",
+            "tier": tier,
+            "outcome": outcome,
+            "exit": float(st_end["exit_reached"]),
+            "steps": steps,
+            "hp": st_end["health"],
+            "kills": st_end["kills"],
+            "keys": int(np.sum(st_end["keys"])),
+            "doors": doors,
+            "ldoors": ldoors,
+            "cells": len(cells),
+            "dmg": st_end["damage_taken"],
+            "ms": float(np.mean(lat)) if lat else 0.0,
+        }
+        results.append(rec)
+        print(
+            f"[{i + 1:2d}/{num_maps}] T{tier} {mname} | {outcome:7s} | steps={rec['steps']:3d} | "
+            f"hp={rec['hp']:4.0f} | kills={rec['kills']:2d} | keys={rec['keys']} | "
+            f"doors={rec['doors']} | ldoors={rec['ldoors']} | cells={rec['cells']:2d} | "
+            f"dmg={rec['dmg']:3.0f} | {rec['ms']:.2f}ms",
+            flush=True,
+        )
+
+    if show_window:
+        cv2.destroyAllWindows()
+
+    if results:
+        print("\n=== 15-Map Summary ===")
+        for t in sorted({r["tier"] for r in results}):
+            sub = [r for r in results if r["tier"] == t]
+            print(
+                f"Tier {t} ({len(sub)} maps): exit={100*np.mean([r['exit'] for r in sub]):5.1f}% | "
+                f"keys={np.mean([r['keys'] for r in sub]):.2f} | doors={np.mean([r['doors'] for r in sub]):.2f} | "
+                f"cells={np.mean([r['cells'] for r in sub]):.1f} | kills={np.mean([r['kills'] for r in sub]):.2f} | "
+                f"dmg={np.mean([r['dmg'] for r in sub]):.1f}"
+            )
+        print(
+            f"Overall ({len(results)} maps): exit={100*np.mean([r['exit'] for r in results]):5.1f}% | "
+            f"mean_act={np.mean([r['ms'] for r in results]):.2f} ms"
+        )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", type=str, default="submission/weights/raymem.pt")
@@ -224,7 +353,13 @@ def main():
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=6007)
+    ap.add_argument("--eval-random", type=int, default=0, help="Run live evaluation across N random maps")
+    ap.add_argument("--delay-ms", type=int, default=15, help="OpenCV frame delay ms in --eval-random")
     args = ap.parse_args()
+
+    if args.eval_random > 0:
+        eval_random_live(num_maps=args.eval_random, show_window=args.show, delay_ms=args.delay_ms)
+        return
 
     if args.serve:
         serve_live(Path(args.ckpt_dir), tier=args.tier, port=args.port)
