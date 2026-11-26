@@ -74,6 +74,7 @@ class ShapedDoomWorkerEnv:
         self._prev_health_dist: float | None = None
         self._exit_sighted: bool = False
         self._prev_turn: int = 0
+        self._turn_streak: int = 0
 
     def set_stage(self, stage: CurriculumStage, map_pool: dict[int, list[tuple[str, str]]] | None = None) -> None:
         self.stage = stage
@@ -185,6 +186,7 @@ class ShapedDoomWorkerEnv:
         self._prev_health_dist = None
         self._exit_sighted = False
         self._prev_turn = 0
+        self._turn_streak = 0
 
         aux = self._update_aux_targets(obs)
         return _extract_compact_obs(obs), aux
@@ -293,16 +295,19 @@ class ShapedDoomWorkerEnv:
                         self._ep_doors += 1
 
         # Discourage spamming USE when no usable door is within actual Doom USE reach (~92 units)
-        # Also penalize trying to open a locked gate without the matching key!
-        if action[7] == 1 and obs_before is not None:
+        # Also penalize trying to open or push into a locked gate without the matching key!
+        if obs_before is not None:
             ht = obs_before["rays"]["hit_type"]
             hd = obs_before["rays"]["distance"]
             near_unlocked = bool(np.any((ht == 2) & (hd < 0.09)))
             near_locked = bool(np.any((ht == 3) & (hd < 0.09)))
-            if near_locked and not opened_locked_this_step:
-                reward -= 0.08  # trying to open locked gate without matching key
-            elif not near_unlocked and not near_locked:
-                reward -= 0.04  # USE spam away from doors
+            if action[7] == 1:
+                if near_locked and not opened_locked_this_step:
+                    reward -= 0.08  # trying to open locked gate without matching key
+                elif not near_unlocked and not near_locked:
+                    reward -= 0.04  # USE spam away from doors
+            if near_locked and keys_prev <= 0.0 and action[0] == 1:
+                reward -= 0.05  # pushing forward into a locked gate with 0 keys
 
         # Discourage blind wall/door shooting, pointless weapon switching, backward wandering, and turn jitter
         enemy_in_fov = False
@@ -319,6 +324,12 @@ class ShapedDoomWorkerEnv:
                 reward -= 0.02
 
         turn_now = 1 if (action[4] == 1 and action[5] == 0) else (-1 if (action[5] == 1 and action[4] == 0) else 0)
+        if turn_now != 0 and turn_now == self._prev_turn:
+            self._turn_streak += 1
+        elif turn_now != 0:
+            self._turn_streak = 1
+        else:
+            self._turn_streak = 0
         if not enemy_in_fov and turn_now != 0 and turn_now == -self._prev_turn:
             reward -= 0.02  # was 0.015: stronger turn-oscillation discouragement
         self._prev_turn = turn_now
@@ -343,17 +354,18 @@ class ShapedDoomWorkerEnv:
         if enemy_in_fov and (action[2] == 1 or action[3] == 1) and ddmg_taken == 0:
             reward += 0.02
 
-        # Exploration count bonus (first visit to 64x64 cell); halved once map is well-explored (>25 cells)
+        # Exploration count bonus (first visit to 64x64 cell); keep full bonus up to 50 cells when searching for a key on T3/T4
+        cell_cap = 50 if (self._cur_tier >= 3 and keys_now == 0.0) else 25
         cell = (int(math.floor(st["x"] / 64.0)), int(math.floor(st["y"] / 64.0)))
         if cell not in self._visited_cells:
             self._visited_cells.add(cell)
-            cell_bonus = self.stage.count_bonus if len(self._visited_cells) <= 25 else self.stage.count_bonus * 0.3
+            cell_bonus = self.stage.count_bonus if len(self._visited_cells) <= cell_cap else self.stage.count_bonus * 0.3
             reward += cell_bonus
 
-        # Idling / spinning-in-place penalty (always applies regardless of ATTACK)
+        # Idling / spinning-in-place penalty (exempt deliberate 180-deg turn-arounds <= 14 steps)
         moved = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
-        if moved < 4.0:
-            reward -= 0.04  # was 0.025: stronger idle discouragement → fewer wasted steps
+        if moved < 4.0 and not (1 <= self._turn_streak <= 14):
+            reward -= 0.04
 
         # --- BFS exit-seeking with time-scaled + close-range weight ---
         # BFS weight ramps from 0.40 → 0.65 in the second half of the episode,
