@@ -203,7 +203,7 @@ class ShapedDoomWorkerEnv:
         # Exit & death
         if st["exit_reached"]:
             rem_frac = max(0.0, 1.0 - st["tic"] / max(1, st["episode_ticks"]))
-            reward += 12.0 + 3.0 * rem_frac
+            reward += 20.0 + 5.0 * rem_frac
         elif st["dead"]:
             reward -= 3.0
 
@@ -276,6 +276,7 @@ class ShapedDoomWorkerEnv:
                 reward += 0.5
 
         # Doors / locked doors opened
+        opened_locked_this_step = False
         if st["door_lock"] is not None and st["sector_ceiling"] is not None:
             for sid, lock in enumerate(st["door_lock"]):
                 if lock >= 0 and sid not in self._opened_doors and st["sector_ceiling"][sid] >= PLAYER_HEIGHT:
@@ -283,19 +284,20 @@ class ShapedDoomWorkerEnv:
                     if lock > 0:
                         reward += 6.0
                         self._ep_locked_doors += 1
+                        opened_locked_this_step = True
                     else:
                         reward += 1.0
                         self._ep_doors += 1
 
         # Discourage spamming USE when no usable door is within actual Doom USE reach (~92 units)
-        # Also penalize trying to open a locked gate without holding any key!
+        # Also penalize trying to open a locked gate without the matching key (i.e. locked door didn't open)!
         if action[7] == 1 and obs_before is not None:
             ht = obs_before["rays"]["hit_type"]
             hd = obs_before["rays"]["distance"]
             near_unlocked = bool(np.any((ht == 2) & (hd < 0.09)))
             near_locked = bool(np.any((ht == 3) & (hd < 0.09)))
-            if near_locked and keys_prev <= 0.0:
-                reward -= 0.08  # trying to open locked gate without key
+            if near_locked and not opened_locked_this_step:
+                reward -= 0.08  # trying to open locked gate without matching key
             elif not near_unlocked and not near_locked:
                 reward -= 0.04  # USE spam away from doors
 
@@ -342,17 +344,18 @@ class ShapedDoomWorkerEnv:
         if moved < 4.0:
             reward -= 0.04  # was 0.025: stronger idle discouragement → fewer wasted steps
 
-        # --- BFS exit-seeking with time-scaled weight ---
-        # BFS weight ramps from 0.40 → 0.65 in the second half of the episode.
-        # This overrides the exploration drive once the agent has seen most of the map.
+        # --- BFS exit-seeking with time-scaled + close-range weight ---
+        # BFS weight ramps from 0.40 → 0.65 in the second half of the episode,
+        # and boosts 2.5x when within 3 cells of the active subgoal (exit/key) so agent never misses E right in front of it.
         bfs_weight = 0.40 + 0.25 * max(0.0, 2.0 * time_frac - 1.0)
         cur_bfs_dist = self._lookup_subgoal_dist(self._cur_wad, self._cur_map, st)
         if cur_bfs_dist is not None and self._prev_bfs_dist is not None:
             if keys_now > keys_prev:
                 self._prev_bfs_dist = cur_bfs_dist
             else:
+                local_mult = 2.5 if cur_bfs_dist <= 3.0 else 1.0
                 delta_bfs = np.clip(self._prev_bfs_dist - cur_bfs_dist, -2.0, 2.0)
-                reward += bfs_weight * float(delta_bfs)
+                reward += bfs_weight * local_mult * float(delta_bfs)
         if not self._exit_sighted and cur_bfs_dist is not None and cur_bfs_dist <= 2.0:
             if self._cur_tier <= 2 or keys_now > 0:
                 self._exit_sighted = True

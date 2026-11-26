@@ -35,9 +35,9 @@ def _render_frame(
     if "grid" in state:
         g = state["grid"][0].cpu().numpy()  # (6, 32, 32): free, wall, door, locked, item, enemy
         panel = np.zeros((32, 32, 3), dtype=np.uint8)
-        panel[..., 0] = np.clip(g[0] * 80 + g[2] * 220, 0, 255)
+        panel[..., 0] = np.clip(g[0] * 80 + g[2] * 220 + g[3] * 200, 0, 255)  # blue: free, door, locked (magenta)
         panel[..., 1] = np.clip(g[4] * 255 + g[1] * 140, 0, 255)
-        panel[..., 2] = np.clip(g[5] * 255 + g[3] * 255 + g[1] * 140, 0, 255)
+        panel[..., 2] = np.clip(g[5] * 255 + g[3] * 255 + g[1] * 140, 0, 255)  # red: enemy (pure red), locked (magenta)
         panel[15:17, 15:17] = (255, 255, 255)
         grid_img = cv2.resize(panel, (360, 360), interpolation=cv2.INTER_NEAREST)
         frame = np.hstack([canvas_bgr, grid_img])
