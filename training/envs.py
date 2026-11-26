@@ -186,7 +186,7 @@ class ShapedDoomWorkerEnv:
         prev = self._prev_state
         dmg_dealt_now = self._read_damage_dealt()
 
-        reward = -0.012  # step urgency penalty
+        reward = -0.006  # moderate step penalty (was -0.012, too aggressive caused reward collapse)
         self._ep_steps += 1
 
         # Exit & death
@@ -242,12 +242,14 @@ class ShapedDoomWorkerEnv:
                 reward -= 0.015
             if action[8] == 1 and obs_before["vitals"][3] > 0:
                 reward -= 0.02
-            if not enemy_in_fov and action[1] == 1:
-                reward -= 0.02
+            # Only penalise BACK when no enemy seen AND health is above 50 (allow tactical retreat)
+            cur_hp_before = float(obs_before["vitals"][0]) * 200.0  # vitals[0] normalised 0-1 over ~200hp range
+            if not enemy_in_fov and action[1] == 1 and cur_hp_before > 50.0:
+                reward -= 0.015
 
         turn_now = 1 if (action[4] == 1 and action[5] == 0) else (-1 if (action[5] == 1 and action[4] == 0) else 0)
         if not enemy_in_fov and turn_now != 0 and turn_now == -self._prev_turn:
-            reward -= 0.025
+            reward -= 0.015  # softened from -0.025
         self._prev_turn = turn_now
 
         # Combat: kills & damage dealt & damage taken
