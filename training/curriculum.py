@@ -74,4 +74,15 @@ STAGES: dict[int, CurriculumStage] = {
         entropy_start=0.003,
         entropy_end=0.0005,
     ),
+    6: CurriculumStage(
+        name="t4_gauntlet",
+        stage_id=6,
+        tier_weights={1: 0.05, 2: 0.15, 3: 0.25, 4: 0.55},
+        auto_open_doors=False,
+        episode_ticks=3500,
+        rnd_coef=0.015,
+        count_bonus=0.06,
+        entropy_start=0.0025,
+        entropy_end=0.0005,
+    ),
 }

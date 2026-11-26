@@ -323,17 +323,21 @@ class ShapedDoomWorkerEnv:
             reward -= 0.02  # was 0.015: stronger turn-oscillation discouragement
         self._prev_turn = turn_now
 
-        # Combat: kills & damage dealt & damage taken
+        # Combat: kills & damage dealt & damage taken (stronger penalty when low HP)
         dkills = max(0, st["kills"] - prev["kills"])
         if dkills > 0:
             reward += 1.5 * dkills
         ddmg_dealt = max(0.0, dmg_dealt_now - self._prev_damage_dealt)
         if ddmg_dealt > 0:
             reward += min(1.5, 0.015 * ddmg_dealt)
+            # Small bonus for using Shotgun/Chaingun (slot >= 3) effectively in combat
+            if enemy_in_fov and float(obs["vitals"][2]) >= 3.0:
+                reward += 0.05
 
         ddmg_taken = max(0.0, st["damage_taken"] - prev["damage_taken"])
         if ddmg_taken > 0:
-            reward -= min(4.0, 0.05 * ddmg_taken)
+            dmg_pen = 0.08 if self._prev_hp < 40.0 else 0.05
+            reward -= min(5.0, dmg_pen * ddmg_taken)
 
         # Reward active strafe-dodging during combat when avoiding damage
         if enemy_in_fov and (action[2] == 1 or action[3] == 1) and ddmg_taken == 0:
