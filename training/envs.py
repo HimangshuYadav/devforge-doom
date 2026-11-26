@@ -245,16 +245,18 @@ class ShapedDoomWorkerEnv:
                     reward += 0.6
                 cur_kdist = float(np.min(efeats[key_mask, 0]))
                 if self._prev_key_dist is not None:
-                    reward += 1.2 * float(np.clip(self._prev_key_dist - cur_kdist, -0.5, 0.5))
+                    # features[:, 0] is distance / 1024, so 1 cell (64u) = 0.0625; *6.0 = +0.375/cell
+                    reward += 6.0 * float(np.clip(self._prev_key_dist - cur_kdist, -0.15, 0.15))
                 self._prev_key_dist = cur_kdist
             else:
                 self._prev_key_dist = None
 
             health_mask = etypes == 5
-            if hp_now < 90.0 and np.any(health_mask):
+            if hp_now < 85.0 and np.any(health_mask):
                 cur_hdist = float(np.min(efeats[health_mask, 0]))
                 if self._prev_health_dist is not None:
-                    reward += 0.6 * float(np.clip(self._prev_health_dist - cur_hdist, -0.5, 0.5))
+                    # *8.0 gives +0.50/cell toward medkit when injured, beating BFS exit pull (+0.40/cell)
+                    reward += 8.0 * float(np.clip(self._prev_health_dist - cur_hdist, -0.15, 0.15))
                 self._prev_health_dist = cur_hdist
             else:
                 self._prev_health_dist = None
@@ -275,13 +277,17 @@ class ShapedDoomWorkerEnv:
                         reward += 1.0
                         self._ep_doors += 1
 
-        # Discourage spamming USE when no closed door is within actual Doom USE reach (~92 units)
+        # Discourage spamming USE when no usable door is within actual Doom USE reach (~92 units)
+        # Also penalize trying to open a locked gate without holding any key!
         if action[7] == 1 and obs_before is not None:
             ht = obs_before["rays"]["hit_type"]
             hd = obs_before["rays"]["distance"]
-            near_door = bool(np.any(((ht == 2) | (ht == 3)) & (hd < 0.09)))
-            if not near_door:
-                reward -= 0.04  # was 0.025: stronger USE-spam discouragement
+            near_unlocked = bool(np.any((ht == 2) & (hd < 0.09)))
+            near_locked = bool(np.any((ht == 3) & (hd < 0.09)))
+            if near_locked and keys_prev <= 0.0:
+                reward -= 0.08  # trying to open locked gate without key
+            elif not near_unlocked and not near_locked:
+                reward -= 0.04  # USE spam away from doors
 
         # Discourage blind wall-shooting, pointless weapon switching, backward wandering, and turn jitter
         enemy_in_fov = False
