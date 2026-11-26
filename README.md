@@ -86,3 +86,42 @@ One NVIDIA **RTX 3090 (24 GB)** shared between evaluation workers. Each agent ge
 - Change anything you want **during training**. Evaluation uses the **vanilla engine**, the
   official wrapper and **unseen maps**.
 - Create the repo during the hackathon. Libraries are fine; the core architecture and training must be yours.
+
+## RayMem-Net: Training & Validation
+
+### 1. Environment Setup
+```bash
+uv sync
+uv pip install torch scipy opencv-python-headless tensorboard tqdm einops
+```
+
+### 2. Reproducing the 4-Phase Curriculum
+All training runs on CPU across 8 parallel ViZDoom workers (`render_buffers=False`), with a held-out 16-map validation suite (`seed_offset=90000`) and Freedoom2 `MAP01–MAP03` included in Tier 4:
+
+```bash
+# Phase 1: Combat & survival baseline (no grid, no RND)
+.venv/bin/python -m training.train --name phase1_combat --stage 1 --total-steps 160000 --num-envs 8
+
+# Phase 2: Ablation vs SpatialGridMemory + RND on multi-room exploration
+.venv/bin/python -m training.train --name phase2_ablate_nogrid --stage 2 --resume training/checkpoints/phase1_combat/best.pt --total-steps 80000
+.venv/bin/python -m training.train --name phase2_grid_rnd --stage 2 --use-grid --use-rnd --resume training/checkpoints/phase1_combat/best.pt --total-steps 80000
+
+# Phase 3: Keycard -> locked door -> exit curriculum
+.venv/bin/python -m training.train --name phase3_keycard --stage 3 --use-grid --use-rnd --resume training/checkpoints/phase2_grid_rnd/best.pt --total-steps 120000
+
+# Phase 4: Full gauntlet + Freedoom maps & export to submission/weights/raymem.pt
+.venv/bin/python -m training.train --name phase4_gauntlet_v2 --stage 4 --use-grid --use-rnd --resume training/checkpoints/phase3_keycard/best.pt --total-steps 200000 --export-submission
+```
+
+### 3. Live Monitoring & Replay Inspection
+- TensorBoard: `.venv/bin/tensorboard --logdir training/runs --port 6006`
+- Live gameplay + 32×32 spatial grid spectator: `.venv/bin/python -m training.watch --serve --ckpt-dir training/checkpoints/phase4_gauntlet_v2 --tier 4 --port 6007`
+
+### 4. Evaluation, Latency Report & Submission Validation
+```bash
+.venv/bin/python -m pytest tests/test_env.py tests/test_raymem.py -q
+.venv/bin/python -m training.eval --checkpoint submission/weights/raymem.pt
+.venv/bin/python validate.py
+```
+
+See [docs/BRIEF.md](docs/BRIEF.md) for the 2-page technical brief and [NOTES.md](NOTES.md) for the full experiment log.

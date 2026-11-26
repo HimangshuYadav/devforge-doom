@@ -104,3 +104,15 @@ Contract version observed: `1.0.0-draft` (`doom_env.CONTRACT_VERSION`).
   1. High T3 combat mortality (`dmg = 91.5–109.5`) kills the agent before completing full 6-room keycard→locked-door→exit loops.
   2. Pressing `USE` when no door is nearby or re-closing an opened door wasn't penalized, wasting steps in doorways.
 - Plan for Phase 4: add training-only door-close / useless-USE shaping + first-discovery keycard/locked-door shaping in `training/envs.py`, give start-room survivability pickups in `train_tier3` (keeping `eval_heldout` fixed!), and run full Stage 3→4 gauntlet training.
+
+### Phase 4: Full Gauntlet (`phase4_gauntlet_v2`, 200k steps)
+- Caught and fixed a reward-shaping bug in initial `phase4_gauntlet`: Doom's auto-closing doors (`arg2=150` tics) dropped below `PLAYER_HEIGHT` after 4.3s and triggered the `-0.35/step` re-close penalty repeatedly (`rew=-119.4`). Removed that per-step check while keeping the `-0.04` non-door `USE` spam penalty, `+0.6/+0.5` first-sighting keycard/locked-door milestones, and `+5.0/+6.0` key/unlock rewards.
+- `phase4_gauntlet_v2` (resumed from `phase3_keycard/best.pt`, Stage 4 mix `10%/25%/35%/30%`, `entropy 0.005 -> 0.0008`, includes Freedoom2 `MAP01–03`):
+  - Rollout reward climbed from `+3.06` to `+10.55` (`+10.09` final), kills to `2.98`, unique cells to `32.5`, keycards to `0.30`, entropy sharpened to `3.15–3.21`.
+  - Best held-out eval (`@ 150,528`, `composite=84.44`, exported to `submission/weights/raymem.pt`):
+    - T1: `50.0%` exit, `13.5` cells, `2.00` kills, `59.5` dmg
+    - T2: `25.0%` exit, `2.00` doors, `28.5` cells, `2.75` kills, `44.5` dmg
+    - T3: `0.0%` exit, `0.75` keycards (`1.00` at 100k), `1.50` doors, `31.2` cells (`36.2` at 100k), `3.00` kills
+    - T4: `0.0%` exit, `0.25` keycards, `3.00` doors, `30.2` cells, `3.75` kills, `83.2` dmg
+  - 1-CPU Latency: `0.67 ms` mean, `0.73 ms` p95, `1.71 ms` max (`692,302` params).
+- **Honest limitation:** Keycard acquisition on unseen T3 reached 75%–100% and multi-room door/combat traversal improved strongly, but backtracking with a held keycard to unlock `RAY_LOCKED` doors (`ldoors=0.00`) and finish T3/T4 exits remains incomplete within the local CPU training budget.

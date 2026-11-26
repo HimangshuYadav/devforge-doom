@@ -55,12 +55,12 @@ STAGES: dict[int, CurriculumStage] = {
     4: CurriculumStage(
         name="full_gauntlet",
         stage_id=4,
-        tier_weights={1: 0.10, 2: 0.20, 3: 0.30, 4: 0.40},
+        tier_weights={1: 0.10, 2: 0.25, 3: 0.35, 4: 0.30},
         auto_open_doors=False,
         episode_ticks=3500,
         rnd_coef=0.03,
-        count_bonus=0.12,
-        entropy_start=0.006,
-        entropy_end=0.001,
+        count_bonus=0.14,
+        entropy_start=0.005,
+        entropy_end=0.0008,
     ),
 }

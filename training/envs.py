@@ -57,6 +57,8 @@ class ShapedDoomWorkerEnv:
         self._ep_locked_doors = 0
         self._key_seen_ttl = 0
         self._locked_seen_ttl = 0
+        self._saw_key_ep = False
+        self._saw_locked_ep = False
 
     def set_stage(self, stage: CurriculumStage, map_pool: dict[int, list[tuple[str, str]]] | None = None) -> None:
         self.stage = stage
@@ -131,11 +133,14 @@ class ShapedDoomWorkerEnv:
         self._ep_locked_doors = 0
         self._key_seen_ttl = 0
         self._locked_seen_ttl = 0
+        self._saw_key_ep = False
+        self._saw_locked_ep = False
 
         aux = self._update_aux_targets(obs)
         return _extract_compact_obs(obs), aux
 
     def step(self, action: np.ndarray) -> tuple[dict[str, np.ndarray], float, bool, np.ndarray, dict[str, Any]]:
+        obs_before = self._env._last_obs
         obs, _, terminated, truncated, _ = self._env.step(action)
         done = bool(terminated or truncated)
         st = self._env.privileged_state()
@@ -156,20 +161,37 @@ class ShapedDoomWorkerEnv:
         keys_now = float(np.sum(st["keys"]))
         keys_prev = float(np.sum(prev["keys"]))
         if keys_now > keys_prev:
-            reward += 3.0 * (keys_now - keys_prev)
+            reward += 5.0 * (keys_now - keys_prev)
+
+        # First-sighting milestone shaping for keycard & locked door
+        if not done:
+            em = obs["visible_entities"]["mask"] > 0
+            if not self._saw_key_ep and np.any(obs["visible_entities"]["entity_type"][em] == 9):
+                self._saw_key_ep = True
+                reward += 0.6
+            if not self._saw_locked_ep and np.any(obs["rays"]["hit_type"] == RAY_LOCKED):
+                self._saw_locked_ep = True
+                reward += 0.5
 
         # Doors / locked doors opened
         if st["door_lock"] is not None and st["sector_ceiling"] is not None:
             for sid, lock in enumerate(st["door_lock"]):
-                if lock >= 0 and sid not in self._opened_doors:
-                    if st["sector_ceiling"][sid] >= PLAYER_HEIGHT:
-                        self._opened_doors.add(sid)
-                        if lock > 0:
-                            reward += 3.5
-                            self._ep_locked_doors += 1
-                        else:
-                            reward += 1.0
-                            self._ep_doors += 1
+                if lock >= 0 and sid not in self._opened_doors and st["sector_ceiling"][sid] >= PLAYER_HEIGHT:
+                    self._opened_doors.add(sid)
+                    if lock > 0:
+                        reward += 6.0
+                        self._ep_locked_doors += 1
+                    else:
+                        reward += 1.0
+                        self._ep_doors += 1
+
+        # Discourage spamming USE when no closed door is nearby
+        if action[7] == 1 and obs_before is not None:
+            ht = obs_before["rays"]["hit_type"]
+            hd = obs_before["rays"]["distance"]
+            near_door = bool(np.any(((ht == 2) | (ht == 3)) & (hd < 0.25)))
+            if not near_door:
+                reward -= 0.04
 
         # Combat: kills & damage dealt & damage taken
         dkills = max(0, st["kills"] - prev["kills"])
