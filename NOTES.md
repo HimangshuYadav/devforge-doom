@@ -116,3 +116,12 @@ Contract version observed: `1.0.0-draft` (`doom_env.CONTRACT_VERSION`).
     - T4: `0.0%` exit, `0.25` keycards, `3.00` doors, `30.2` cells, `3.75` kills, `83.2` dmg
   - 1-CPU Latency: `0.67 ms` mean, `0.73 ms` p95, `1.71 ms` max (`692,302` params).
 - **Honest limitation:** Keycard acquisition on unseen T3 reached 75%–100% and multi-room door/combat traversal improved strongly, but backtracking with a held keycard to unlock `RAY_LOCKED` doors (`ldoors=0.00`) and finish T3/T4 exits remains incomplete within the local CPU training budget.
+
+### Phase 4 Refined (`phase4_refined`, 120k steps, post-audit fixes)
+- Audited `DoomAgent` action probabilities on `MAP13` and caught three wasted-step bugs:
+  1. `moved < 4.0 and action[6] == 0` let holding `ATTACK=1` bypass the idle penalty (`ATTACK=0.914`, `TURN_RIGHT=0.935`).
+  2. No penalty for firing without an enemy/barrel in FOV or spamming `SELECT_NEXT_WEAPON=1` (`0.313`).
+  3. Uniform room dimensions + single texture theme in `mapgen.py`.
+- Fixed `envs.py` (unconditional idle penalty, blind-fire & pointless-weapon-switch penalties, softened `USE` penalty), upgraded `mapgen.py` (randomized per-row/col room dimensions, cover pillars, varied Freedoom wall/floor/ceiling textures & lighting), and fine-tuned 120k steps (`phase4_refined`):
+  - **First held-out Tier 3 unlocks & exits (`@ 80,896`, exported to `submission/weights/raymem.pt`):** T3 `25.0%` exit, `0.75` keycards, **`0.50` locked doors unlocked**, `31.8` cells, `3.25` kills, `74.5` dmg; T1 `50%`–`75%` exit; T2 `27.5` cells / `1.75` doors; T4 `0.25` keys / `1.75` doors.
+  - 1-CPU Latency: `0.61 ms` mean, `0.68 ms` p95, `1.01 ms` max.
