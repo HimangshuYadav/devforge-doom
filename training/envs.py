@@ -67,6 +67,9 @@ class ShapedDoomWorkerEnv:
         self._cur_wad = ""
         self._cur_map = ""
         self._prev_bfs_dist: float | None = None
+        self._prev_hp: float = 100.0
+        self._exit_sighted: bool = False
+        self._low_hp_steps: int = 0
 
     def set_stage(self, stage: CurriculumStage, map_pool: dict[int, list[tuple[str, str]]] | None = None) -> None:
         self.stage = stage
@@ -168,6 +171,9 @@ class ShapedDoomWorkerEnv:
         self._locked_seen_ttl = 0
         self._saw_key_ep = False
         self._saw_locked_ep = False
+        self._prev_hp = float(st.get("health", 100.0))
+        self._exit_sighted = False
+        self._low_hp_steps = 0
 
         aux = self._update_aux_targets(obs)
         return _extract_compact_obs(obs), aux
@@ -248,6 +254,22 @@ class ShapedDoomWorkerEnv:
         if ddmg_taken > 0:
             reward -= min(2.0, 0.02 * ddmg_taken)
 
+        # --- FIX 2: Health/dodge shaping ---
+        # Track low-HP steps: if agent keeps taking damage while standing still, penalise
+        cur_hp = float(st.get("health", 100.0))
+        if ddmg_taken > 10.0:
+            # Heavy hit while not strafing → strong incentive to have been moving
+            moved_now = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
+            if moved_now < 4.0:
+                reward -= 0.3   # "you should have been strafing"
+            self._low_hp_steps = min(self._low_hp_steps + 3, 20)
+        elif cur_hp > self._prev_hp:
+            self._low_hp_steps = max(0, self._low_hp_steps - 1)
+        # Persistent low-HP penalty: motivates flee/retreat
+        if cur_hp < 30.0 and not done:
+            reward -= 0.04
+        self._prev_hp = cur_hp
+
         # Exploration count bonus (first visit to 64x64 cell)
         cell = (int(math.floor(st["x"] / 64.0)), int(math.floor(st["y"] / 64.0)))
         if cell not in self._visited_cells:
@@ -259,11 +281,22 @@ class ShapedDoomWorkerEnv:
         if moved < 4.0:
             reward -= 0.025
 
-        # Potential-based BFS subgoal shaping (training-only dense breadcrumbs across rooms/keys/doors)
+        # --- FIX 3: Stronger BFS exit-seeking (0.22→0.40 weight) ---
+        # BFS now guides toward the active subgoal (key if needed, else exit),
+        # always enabled even when key count changes (new subgoal immediately usable).
         cur_bfs_dist = self._lookup_subgoal_dist(self._cur_wad, self._cur_map, st)
-        if cur_bfs_dist is not None and self._prev_bfs_dist is not None and keys_now == keys_prev:
-            delta_bfs = np.clip(self._prev_bfs_dist - cur_bfs_dist, -2.0, 2.0)
-            reward += 0.22 * float(delta_bfs)
+        if cur_bfs_dist is not None and self._prev_bfs_dist is not None:
+            # Allow shaping across key pickup (prev_dist resets on key gain)
+            if keys_now > keys_prev:
+                # Key just picked up: new subgoal is now exit — reset distance baseline
+                self._prev_bfs_dist = cur_bfs_dist
+            else:
+                delta_bfs = np.clip(self._prev_bfs_dist - cur_bfs_dist, -2.0, 2.0)
+                reward += 0.40 * float(delta_bfs)
+        if not self._exit_sighted and cur_bfs_dist is not None and cur_bfs_dist <= 2.0:
+            if self._cur_tier <= 2 or keys_now > 0:
+                self._exit_sighted = True
+                reward += 0.5
         self._prev_bfs_dist = cur_bfs_dist
 
         self._prev_state = st
