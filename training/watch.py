@@ -216,13 +216,17 @@ def serve_live(
 
 def eval_random_live(
     num_maps: int = 15,
-    seed: int = 54321,
+    seed: int | None = None,
     show_window: bool = True,
-    delay_ms: int = 15,
+    delay_ms: int = 95,
 ) -> None:
     """Evaluate submission/agent.py across N unseen random maps with a live gameplay + spatial grid window."""
     import math
     import random
+
+    if seed is None:
+        seed = random.SystemRandom().randint(1, 2**30)
+    print(f"Generating {num_maps} fresh random maps (seed={seed})...", flush=True)
 
     tiers = [((i * 4) // num_maps) + 1 for i in range(num_maps)]
     grids = {}
@@ -354,11 +358,12 @@ def main():
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=6007)
     ap.add_argument("--eval-random", type=int, default=0, help="Run live evaluation across N random maps")
-    ap.add_argument("--delay-ms", type=int, default=15, help="OpenCV frame delay ms in --eval-random")
+    ap.add_argument("--seed", type=int, default=None, help="Optional fixed seed (default: random each run)")
+    ap.add_argument("--delay-ms", type=int, default=95, help="OpenCV frame delay ms in --eval-random (~95ms = real-time)")
     args = ap.parse_args()
 
     if args.eval_random > 0:
-        eval_random_live(num_maps=args.eval_random, show_window=args.show, delay_ms=args.delay_ms)
+        eval_random_live(num_maps=args.eval_random, seed=args.seed, show_window=args.show, delay_ms=args.delay_ms)
         return
 
     if args.serve:

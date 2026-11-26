@@ -46,6 +46,14 @@ DOOR_TEXTURES = {
     "Y": "DOORYEL",
 }
 
+WALL_TEXTURES = (
+    "STARTAN2", "STONE2", "STONE3", "GRAY1", "GRAY4", "BROWN1",
+    "BROWNGRN", "METAL1", "PIPE2", "WOOD1", "BRICK1", "TEKWALL1",
+    "MARBLE1", "REDWALL",
+)
+FLOOR_FLATS = ("FLOOR0_1", "FLOOR4_8", "FLOOR5_1", "FLOOR7_1", "FLAT1_1", "FLAT14")
+CEIL_FLATS = ("CEIL1_1", "CEIL3_5", "CEIL5_1")
+
 
 def grid_to_udmf(grid: list[str], player_angle: int = 0) -> str:
     """Compile a 2D ASCII grid (row 0 = north/top) into a valid ZDoom UDMF TEXTMAP string.
@@ -61,6 +69,14 @@ def grid_to_udmf(grid: list[str], player_angle: int = 0) -> str:
     """
     rows = len(grid)
     cols = len(grid[0])
+
+    # Deterministic visual theme seeded from map layout so every distinct map looks distinct
+    theme_rng = random.Random(hash(("".join(grid), player_angle)))
+    wall_tex = theme_rng.choice(WALL_TEXTURES)
+    floor_tex_main = theme_rng.choice(FLOOR_FLATS)
+    ceil_tex_main = theme_rng.choice(CEIL_FLATS)
+    ceil_height_main = theme_rng.choice((112, 128, 144, 160))
+    light_level = theme_rng.choice((152, 176, 192, 216))
 
     def cell(r: int, c: int) -> str:
         if 0 <= r < rows and 0 <= c < cols:
@@ -90,9 +106,9 @@ def grid_to_udmf(grid: list[str], player_angle: int = 0) -> str:
             if ch in DOOR_CHARS:
                 sec_id[r][c] = add_sector("FLAT5_4", 0)
             elif ch == "E":
-                sec_id[r][c] = add_sector("GATE3", 128)
+                sec_id[r][c] = add_sector("GATE3", ceil_height_main)
             else:
-                sid = add_sector("FLOOR0_1", 128)
+                sid = add_sector(floor_tex_main, ceil_height_main)
                 stack = [(r, c)]
                 sec_id[r][c] = sid
                 while stack:
@@ -168,7 +184,7 @@ def grid_to_udmf(grid: list[str], player_angle: int = 0) -> str:
                 # Ensure if one side is void (-1), the open sector is sidefront
                 if s_there < 0:
                     v1, v2 = get_vert(*p1), get_vert(*p2)
-                    mid_tex = "DOORTRAK" if ch in DOOR_CHARS else "STARTAN2"
+                    mid_tex = "DOORTRAK" if ch in DOOR_CHARS else wall_tex
                     sf = add_side(s_here, mid=mid_tex)
                     linedefs.append(f"linedef {{ v1 = {v1}; v2 = {v2}; sidefront = {sf}; blocking = true; dontpegbottom = true; }}")
                     continue
@@ -234,8 +250,8 @@ def grid_to_udmf(grid: list[str], player_angle: int = 0) -> str:
         lines.append(f"vertex {{ x = {vx:.1f}; y = {vy:.1f}; }}")
     for sec in sectors:
         lines.append(
-            f'sector {{ texturefloor = "{sec["floor"]}"; textureceiling = "CEIL1_1"; '
-            f'heightfloor = 0; heightceiling = {sec["ceil_h"]}; lightlevel = 192; }}'
+            f'sector {{ texturefloor = "{sec["floor"]}"; textureceiling = "{ceil_tex_main}"; '
+            f'heightfloor = 0; heightceiling = {sec["ceil_h"]}; lightlevel = {light_level}; }}'
         )
     lines.extend(sidedefs)
     lines.extend(linedefs)
@@ -281,32 +297,31 @@ def _carve_grid_rooms(
     room_rows: int,
     room_cols: int,
     min_rw: int = 3,
-    max_rw: int = 5,
+    max_rw: int = 6,
     door_prob: float = 0.7,
-) -> tuple[list[list[str]], list[RoomRect], dict[tuple[int, int], list[tuple[int, int, tuple[int, int]]]]]:
-    """Generate a grid of rooms separated by 1-cell-thick walls with carved doorways/passages.
+) -> tuple[list[list[str]], list[RoomRect], dict[tuple[int, int], tuple[int, int]]]:
+    """Generate rooms of varied sizes separated by walls with randomized doorways and cover pillars."""
+    row_hs = [rng.randint(min_rw, max_rw) for _ in range(room_rows)]
+    col_ws = [rng.randint(min_rw, max_rw) for _ in range(room_cols)]
+    row_starts = [1]
+    for h in row_hs[:-1]:
+        row_starts.append(row_starts[-1] + h + 1)
+    col_starts = [1]
+    for w in col_ws[:-1]:
+        col_starts.append(col_starts[-1] + w + 1)
 
-    Returns:
-      canvas: 2D char list ('#' walls, '.' floor)
-      rooms: flat list of RoomRect
-      adj: adjacency {room_idx: [(neighbor_idx, (door_r, door_c), ...)]}
-    """
-    # Place rooms on a macro grid with uniform cell size so doorways always align cleanly
-    cell_h = rng.randint(min_rw, max_rw)
-    cell_w = rng.randint(min_rw, max_rw)
-    total_h = room_rows * (cell_h + 1) + 1
-    total_w = room_cols * (cell_w + 1) + 1
+    total_h = sum(row_hs) + room_rows + 1
+    total_w = sum(col_ws) + room_cols + 1
     canvas = [["#" for _ in range(total_w)] for _ in range(total_h)]
 
     rooms: list[RoomRect] = []
     macro_to_idx: dict[tuple[int, int], int] = {}
     for mr in range(room_rows):
         for mc in range(room_cols):
-            r0 = 1 + mr * (cell_h + 1)
-            c0 = 1 + mc * (cell_w + 1)
-            # Slight room-size jitter while keeping doorways connected
-            rh = cell_h
-            rw = cell_w
+            r0 = row_starts[mr]
+            c0 = col_starts[mc]
+            rh = row_hs[mr]
+            rw = col_ws[mc]
             rect = RoomRect(r0, c0, rh, rw)
             idx = len(rooms)
             rooms.append(rect)
@@ -314,10 +329,17 @@ def _carve_grid_rooms(
             for r in range(r0, r0 + rh):
                 for c in range(c0, c0 + rw):
                     canvas[r][c] = "."
+            # Optional interior cover pillar in larger rooms (never on room center)
+            if rh >= 5 and rw >= 5 and rng.random() < 0.55:
+                pr = rng.randint(r0 + 1, r0 + rh - 2)
+                pc = rng.randint(c0 + 1, c0 + rw - 2)
+                if (pr, pc) != rect.center:
+                    canvas[pr][pc] = "#"
 
     # Build a random spanning tree of rooms first (guarantees 100% connectivity)
-    visited = {(0, 0)}
-    frontier = [(0, 0)]
+    start_node = (rng.randrange(room_rows), rng.randrange(room_cols))
+    visited = {start_node}
+    frontier = [start_node]
     edges: list[tuple[tuple[int, int], tuple[int, int]]] = []
     while frontier:
         cur = frontier[-1]
@@ -335,8 +357,6 @@ def _carve_grid_rooms(
         else:
             frontier.pop()
 
-    # Optionally add extra loop edges (for non-keycard tiers or multi-path exploration)
-    adj_pairs: set[tuple[int, int]] = set()
     door_coords: dict[tuple[int, int], tuple[int, int]] = {}
 
     def connect(a: tuple[int, int], b: tuple[int, int], allow_door: bool = True):
@@ -345,17 +365,25 @@ def _carve_grid_rooms(
         if a[0] == b[0]:  # horizontal neighbors
             left_r = ra if a[1] < b[1] else rb
             wall_c = left_r.c0 + left_r.w
-            door_r = left_r.r0 + left_r.h // 2
+            # Pick a doorway row where both sides are open '.'
+            valid_rs = [
+                r for r in range(left_r.r0, left_r.r0 + left_r.h)
+                if canvas[r][wall_c - 1] == "." and canvas[r][wall_c + 1] == "."
+            ]
+            door_r = rng.choice(valid_rs) if valid_rs else (left_r.r0 + left_r.h // 2)
             dc_coord = (door_r, wall_c)
         else:  # vertical neighbors
             top_r = ra if a[0] < b[0] else rb
             wall_r = top_r.r0 + top_r.h
-            door_c = top_r.c0 + top_r.w // 2
+            valid_cs = [
+                c for c in range(top_r.c0, top_r.c0 + top_r.w)
+                if canvas[wall_r - 1][c] == "." and canvas[wall_r + 1][c] == "."
+            ]
+            door_c = rng.choice(valid_cs) if valid_cs else (top_r.c0 + top_r.w // 2)
             dc_coord = (wall_r, door_c)
         ch = "D" if (allow_door and rng.random() < door_prob) else "."
         canvas[dc_coord[0]][dc_coord[1]] = ch
         key = (min(ia, ib), max(ia, ib))
-        adj_pairs.add(key)
         door_coords[key] = dc_coord
 
     for a, b in edges:

@@ -64,8 +64,8 @@ Reactive policies forget rooms, dead ends, and locked doors as soon as walls occ
 
 ### Final Phase 4 Held-Out Per-Tier Evaluation (`submission/weights/raymem.pt`)
 
-- **Tier 1 (Combat & Survival):** `50.0%` exit, `13.5` cells, `2.00` kills, `59.5` damage taken (`75–100%` peak in Phase 1–3)
-- **Tier 2 (Multi-Room Exploration):** `25.0%` exit, `2.00` doors opened, `28.5` cells, `2.75` kills, `44.5` damage taken
-- **Tier 3 (Keycard Progression):** `0.75–1.00` keycards picked up, `1.50` doors opened, `31.2–36.2` cells, `3.00` kills
-- **Tier 4 (Full Gauntlet):** `0.25` keycards, `3.00` doors opened, `30.2` cells, `3.75` kills, `83.2` damage taken
-- **1-CPU-Thread Latency (`torch.set_num_threads(1)`):** `0.56 ms` mean, `0.61 ms` p95, `0.68 ms` p99, `0.73 ms` max (Repo size: `3.0 MB` via Git LFS).
+- **Tier 1 (Combat & Survival):** `50.0%–75.0%` exit, `17.0–24.5` cells, `2.75–3.00` kills
+- **Tier 2 (Multi-Room Exploration):** `25.0%` exit (`phase4_gauntlet_v2`), `1.75–2.00` doors opened, `27.5–28.5` cells, `2.75` kills, `42.8–44.5` damage taken
+- **Tier 3 (Keycard Progression):** **`25.0%` exit**, `0.75` keycards picked up, **`0.50` locked doors unlocked**, `31.8` cells, `3.25` kills, `74.5` damage taken
+- **Tier 4 (Full Gauntlet):** `0.25` keycards, `1.75–3.00` doors opened, `30.2` peak cells, `3.75` peak kills
+- **1-CPU-Thread Latency (`torch.set_num_threads(1)`):** `0.61 ms` mean, `0.68 ms` p95, `1.01 ms` max (Repo size: `3.0 MB` via Git LFS).

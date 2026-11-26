@@ -191,7 +191,17 @@ class ShapedDoomWorkerEnv:
             hd = obs_before["rays"]["distance"]
             near_door = bool(np.any(((ht == 2) | (ht == 3)) & (hd < 0.25)))
             if not near_door:
-                reward -= 0.04
+                reward -= 0.015
+
+        # Discourage blind wall-shooting and pointless weapon switching
+        if obs_before is not None:
+            em = obs_before["visible_entities"]["mask"] > 0
+            et = obs_before["visible_entities"]["entity_type"][em]
+            enemy_in_fov = bool(np.any(((et >= 1) & (et <= 3)) | (et == 10)))
+            if action[6] == 1 and not enemy_in_fov:
+                reward -= 0.015
+            if action[8] == 1 and obs_before["vitals"][3] > 0:
+                reward -= 0.02
 
         # Combat: kills & damage dealt & damage taken
         dkills = max(0, st["kills"] - prev["kills"])
@@ -211,10 +221,10 @@ class ShapedDoomWorkerEnv:
             self._visited_cells.add(cell)
             reward += self.stage.count_bonus
 
-        # Idling / stuck penalty (no movement & not attacking)
+        # Idling / spinning-in-place penalty (always applies regardless of ATTACK)
         moved = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
-        if moved < 4.0 and action[6] == 0:
-            reward -= 0.01
+        if moved < 4.0:
+            reward -= 0.025
 
         self._prev_state = st
         self._prev_damage_dealt = dmg_dealt_now
