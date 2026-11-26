@@ -68,6 +68,10 @@ class ShapedDoomWorkerEnv:
         self._cur_map = ""
         self._prev_bfs_dist: float | None = None
         self._prev_hp: float = 100.0
+        self._prev_armor: float = 0.0
+        self._prev_ammo: float = 0.0
+        self._prev_key_dist: float | None = None
+        self._prev_health_dist: float | None = None
         self._exit_sighted: bool = False
         self._prev_turn: int = 0
 
@@ -172,6 +176,10 @@ class ShapedDoomWorkerEnv:
         self._saw_key_ep = False
         self._saw_locked_ep = False
         self._prev_hp = float(st.get("health", 100.0))
+        self._prev_armor = float(obs["vitals"][1])
+        self._prev_ammo = float(np.sum(obs["vitals"][4:8]))
+        self._prev_key_dist = None
+        self._prev_health_dist = None
         self._exit_sighted = False
         self._prev_turn = 0
 
@@ -200,14 +208,57 @@ class ShapedDoomWorkerEnv:
         keys_now = float(np.sum(st["keys"]))
         keys_prev = float(np.sum(prev["keys"]))
         if keys_now > keys_prev:
-            reward += 5.0 * (keys_now - keys_prev)
+            reward += 8.0 * (keys_now - keys_prev)
+            self._prev_key_dist = None
 
-        # First-sighting milestone shaping for keycard & locked door
+        # Health / medkit / stimpack, armor, ammo, and general item pickups
+        hp_now = float(st["health"])
+        dhealth = max(0.0, hp_now - self._prev_hp)
+        if dhealth > 0.0:
+            hp_mult = 0.15 if self._prev_hp < 50.0 else 0.10
+            reward += min(4.0, hp_mult * dhealth)
+            self._prev_health_dist = None
+
+        armor_now = float(obs["vitals"][1])
+        darmor = max(0.0, armor_now - self._prev_armor)
+        if darmor > 0.0:
+            reward += min(3.0, 0.03 * darmor)
+
+        ammo_now = float(np.sum(obs["vitals"][4:8]))
+        dammo = max(0.0, ammo_now - self._prev_ammo)
+        if dammo > 0.0:
+            reward += min(1.5, 0.05 * dammo)
+
+        ditems = max(0, int(st["items"]) - int(prev["items"]))
+        if ditems > 0:
+            reward += 0.30 * ditems
+
+        # First-sighting milestone + approach shaping for visible keycards & medkits
         if not done:
             em = obs["visible_entities"]["mask"] > 0
-            if not self._saw_key_ep and np.any(obs["visible_entities"]["entity_type"][em] == 9):
-                self._saw_key_ep = True
-                reward += 0.6
+            etypes = obs["visible_entities"]["entity_type"][em]
+            efeats = obs["visible_entities"]["features"][em]
+            key_mask = etypes == 9
+            if np.any(key_mask):
+                if not self._saw_key_ep:
+                    self._saw_key_ep = True
+                    reward += 0.6
+                cur_kdist = float(np.min(efeats[key_mask, 0]))
+                if self._prev_key_dist is not None:
+                    reward += 1.2 * float(np.clip(self._prev_key_dist - cur_kdist, -0.5, 0.5))
+                self._prev_key_dist = cur_kdist
+            else:
+                self._prev_key_dist = None
+
+            health_mask = etypes == 5
+            if hp_now < 90.0 and np.any(health_mask):
+                cur_hdist = float(np.min(efeats[health_mask, 0]))
+                if self._prev_health_dist is not None:
+                    reward += 0.6 * float(np.clip(self._prev_health_dist - cur_hdist, -0.5, 0.5))
+                self._prev_health_dist = cur_hdist
+            else:
+                self._prev_health_dist = None
+
             if not self._saw_locked_ep and np.any(obs["rays"]["hit_type"] == RAY_LOCKED):
                 self._saw_locked_ep = True
                 reward += 0.5
@@ -243,8 +294,7 @@ class ShapedDoomWorkerEnv:
             if action[8] == 1 and obs_before["vitals"][3] > 0:
                 reward -= 0.02
             # Only penalise BACK when no enemy seen AND health is above 50 (allow tactical retreat)
-            cur_hp_before = float(obs_before["vitals"][0]) * 200.0  # vitals[0] normalised 0-1 over ~200hp range
-            if not enemy_in_fov and action[1] == 1 and cur_hp_before > 50.0:
+            if not enemy_in_fov and action[1] == 1 and self._prev_hp > 50.0:
                 reward -= 0.02   # was 0.015
 
         turn_now = 1 if (action[4] == 1 and action[5] == 0) else (-1 if (action[5] == 1 and action[4] == 0) else 0)
@@ -294,6 +344,9 @@ class ShapedDoomWorkerEnv:
         self._prev_bfs_dist = cur_bfs_dist
 
         self._prev_state = st
+        self._prev_hp = hp_now
+        self._prev_armor = armor_now
+        self._prev_ammo = ammo_now
         self._prev_damage_dealt = dmg_dealt_now
         self._ep_reward += reward
         self._ep_ext_reward += reward
