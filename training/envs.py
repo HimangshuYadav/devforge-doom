@@ -1,0 +1,312 @@
+"""Vectorized ViZDoom training environments with reward shaping and exploration counts."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import math
+import multiprocessing as mp
+import random
+from typing import Any
+
+import numpy as np
+
+from doom_env import make_env
+from doom_env.sensors import PLAYER_HEIGHT, RAY_LOCKED
+
+from .curriculum import CurriculumStage
+
+
+def _extract_compact_obs(obs: dict) -> dict[str, np.ndarray]:
+    """Strip rgb/depth during ray+entity+vitals training for fast IPC."""
+    return {
+        "ray_distance": obs["rays"]["distance"].astype(np.float32, copy=False),
+        "ray_hit_type": obs["rays"]["hit_type"].astype(np.int64, copy=False),
+        "vitals": obs["vitals"].astype(np.float32, copy=False),
+        "ent_features": obs["visible_entities"]["features"].astype(np.float32, copy=False),
+        "ent_type": obs["visible_entities"]["entity_type"].astype(np.int64, copy=False),
+        "ent_mask": obs["visible_entities"]["mask"].astype(np.int8, copy=False),
+    }
+
+
+class ShapedDoomWorkerEnv:
+    """Single-worker manager over a map pool with LRU DoomEnv caching and reward shaping."""
+
+    def __init__(
+        self,
+        map_pool: dict[int, list[tuple[str, str]]],
+        stage: CurriculumStage,
+        seed: int = 0,
+        max_cached_envs: int = 6,
+    ):
+        self.map_pool = map_pool
+        self.stage = stage
+        self.rng = random.Random(seed)
+        self.max_cached_envs = max_cached_envs
+        self._cache: OrderedDict[tuple[str, str, int], Any] = OrderedDict()
+
+        self._env = None
+        self._cur_tier = 1
+        self._prev_state: dict | None = None
+        self._prev_damage_dealt = 0.0
+        self._opened_doors: set[int] = set()
+        self._visited_cells: set[tuple[int, int]] = set()
+        self._ep_reward = 0.0
+        self._ep_ext_reward = 0.0
+        self._ep_steps = 0
+        self._ep_doors = 0
+        self._ep_locked_doors = 0
+        self._key_seen_ttl = 0
+        self._locked_seen_ttl = 0
+
+    def set_stage(self, stage: CurriculumStage, map_pool: dict[int, list[tuple[str, str]]] | None = None) -> None:
+        self.stage = stage
+        if map_pool is not None:
+            self.map_pool = map_pool
+            self.close_cached()
+
+    def close_cached(self) -> None:
+        for env in self._cache.values():
+            env.close()
+        self._cache.clear()
+        self._env = None
+
+    def _get_env(self, wad: str, map_name: str, episode_ticks: int):
+        key = (wad, map_name, episode_ticks)
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        env = make_env(wad, map_name, episode_ticks=episode_ticks, render_buffers=False)
+        self._cache[key] = env
+        while len(self._cache) > self.max_cached_envs:
+            _, old_env = self._cache.popitem(last=False)
+            old_env.close()
+        return env
+
+    def _sample_map(self) -> tuple[int, str, str]:
+        tiers = [t for t, w in self.stage.tier_weights.items() if w > 0 and t in self.map_pool and self.map_pool[t]]
+        weights = [self.stage.tier_weights[t] for t in tiers]
+        tier = self.rng.choices(tiers, weights=weights, k=1)[0]
+        wad, map_name = self.rng.choice(self.map_pool[tier])
+        return tier, wad, map_name
+
+    def _read_damage_dealt(self) -> float:
+        try:
+            import vizdoom as vd
+            if hasattr(vd.GameVariable, "DAMAGECOUNT"):
+                return float(self._env._game.get_game_variable(vd.GameVariable.DAMAGECOUNT))
+        except Exception:
+            pass
+        return 0.0
+
+    def _update_aux_targets(self, obs: dict) -> np.ndarray:
+        ent_mask = obs["visible_entities"]["mask"] > 0
+        ent_types = obs["visible_entities"]["entity_type"][ent_mask]
+        key_now = bool(np.any(ent_types == 9))  # entity_type 9 = 'key'
+        locked_now = bool(np.any(obs["rays"]["hit_type"] == RAY_LOCKED))
+        self._key_seen_ttl = 24 if key_now else max(0, self._key_seen_ttl - 1)
+        self._locked_seen_ttl = 24 if locked_now else max(0, self._locked_seen_ttl - 1)
+        return np.array([float(self._key_seen_ttl > 0), float(self._locked_seen_ttl > 0)], dtype=np.float32)
+
+    def reset(self) -> tuple[dict[str, np.ndarray], np.ndarray]:
+        tier, wad, map_name = self._sample_map()
+        self._cur_tier = tier
+        self._env = self._get_env(wad, map_name, self.stage.episode_ticks)
+        obs, _ = self._env.reset(seed=self.rng.randint(0, 2**30))
+        st = self._env.privileged_state()
+
+        self._prev_state = st
+        self._prev_damage_dealt = self._read_damage_dealt()
+        self._opened_doors = set()
+        if st["door_lock"] is not None and st["sector_ceiling"] is not None:
+            for sid, lock in enumerate(st["door_lock"]):
+                if lock >= 0 and st["sector_ceiling"][sid] >= PLAYER_HEIGHT:
+                    self._opened_doors.add(sid)
+
+        cell = (int(math.floor(st["x"] / 64.0)), int(math.floor(st["y"] / 64.0)))
+        self._visited_cells = {cell}
+        self._ep_reward = 0.0
+        self._ep_ext_reward = 0.0
+        self._ep_steps = 0
+        self._ep_doors = 0
+        self._ep_locked_doors = 0
+        self._key_seen_ttl = 0
+        self._locked_seen_ttl = 0
+
+        aux = self._update_aux_targets(obs)
+        return _extract_compact_obs(obs), aux
+
+    def step(self, action: np.ndarray) -> tuple[dict[str, np.ndarray], float, bool, np.ndarray, dict[str, Any]]:
+        obs, _, terminated, truncated, _ = self._env.step(action)
+        done = bool(terminated or truncated)
+        st = self._env.privileged_state()
+        prev = self._prev_state
+        dmg_dealt_now = self._read_damage_dealt()
+
+        reward = -0.003  # small time penalty
+        self._ep_steps += 1
+
+        # Exit & death
+        if st["exit_reached"]:
+            rem_frac = max(0.0, 1.0 - st["tic"] / max(1, st["episode_ticks"]))
+            reward += 10.0 + 2.0 * rem_frac
+        elif st["dead"]:
+            reward -= 3.0
+
+        # Keys picked up
+        keys_now = float(np.sum(st["keys"]))
+        keys_prev = float(np.sum(prev["keys"]))
+        if keys_now > keys_prev:
+            reward += 3.0 * (keys_now - keys_prev)
+
+        # Doors / locked doors opened
+        if st["door_lock"] is not None and st["sector_ceiling"] is not None:
+            for sid, lock in enumerate(st["door_lock"]):
+                if lock >= 0 and sid not in self._opened_doors:
+                    if st["sector_ceiling"][sid] >= PLAYER_HEIGHT:
+                        self._opened_doors.add(sid)
+                        if lock > 0:
+                            reward += 3.5
+                            self._ep_locked_doors += 1
+                        else:
+                            reward += 1.0
+                            self._ep_doors += 1
+
+        # Combat: kills & damage dealt & damage taken
+        dkills = max(0, st["kills"] - prev["kills"])
+        if dkills > 0:
+            reward += 1.5 * dkills
+        ddmg_dealt = max(0.0, dmg_dealt_now - self._prev_damage_dealt)
+        if ddmg_dealt > 0:
+            reward += min(1.5, 0.015 * ddmg_dealt)
+
+        ddmg_taken = max(0.0, st["damage_taken"] - prev["damage_taken"])
+        if ddmg_taken > 0:
+            reward -= min(2.0, 0.02 * ddmg_taken)
+
+        # Exploration count bonus (first visit to 64x64 cell)
+        cell = (int(math.floor(st["x"] / 64.0)), int(math.floor(st["y"] / 64.0)))
+        if cell not in self._visited_cells:
+            self._visited_cells.add(cell)
+            reward += self.stage.count_bonus
+
+        # Idling / stuck penalty (no movement & not attacking)
+        moved = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
+        if moved < 4.0 and action[6] == 0:
+            reward -= 0.01
+
+        self._prev_state = st
+        self._prev_damage_dealt = dmg_dealt_now
+        self._ep_reward += reward
+        self._ep_ext_reward += reward
+
+        info: dict[str, Any] = {}
+        if done:
+            info["episode"] = {
+                "reward": self._ep_reward,
+                "steps": self._ep_steps,
+                "tier": self._cur_tier,
+                "exit_reached": float(st["exit_reached"]),
+                "dead": float(st["dead"]),
+                "keycards": float(np.sum(st["keys"])),
+                "doors_opened": float(self._ep_doors),
+                "locked_doors_opened": float(self._ep_locked_doors),
+                "unique_cells": float(len(self._visited_cells)),
+                "kills": float(st["kills"]),
+                "damage_taken": float(st["damage_taken"]),
+            }
+            next_obs, aux = self.reset()
+        else:
+            aux = self._update_aux_targets(obs)
+            next_obs = _extract_compact_obs(obs)
+
+        return next_obs, float(reward), done, aux, info
+
+
+def _worker_loop(conn, map_pool, stage, seed: int):
+    worker = ShapedDoomWorkerEnv(map_pool, stage, seed=seed)
+    try:
+        while True:
+            cmd, payload = conn.recv()
+            if cmd == "reset":
+                obs, aux = worker.reset()
+                conn.send((obs, aux))
+            elif cmd == "step":
+                conn.send(worker.step(payload))
+            elif cmd == "set_stage":
+                new_stage, new_pool = payload
+                worker.set_stage(new_stage, new_pool)
+                conn.send(True)
+            elif cmd == "close":
+                worker.close_cached()
+                conn.close()
+                break
+    except EOFError:
+        worker.close_cached()
+
+
+class DoomVecEnv:
+    """Multiprocess vectorized Doom environment."""
+
+    def __init__(
+        self,
+        num_envs: int,
+        map_pool: dict[int, list[tuple[str, str]]],
+        stage: CurriculumStage,
+        seed: int = 42,
+    ):
+        self.num_envs = num_envs
+        ctx = mp.get_context("spawn")
+        self._conns = []
+        self._procs = []
+        for i in range(num_envs):
+            parent_conn, child_conn = ctx.Pipe()
+            proc = ctx.Process(
+                target=_worker_loop,
+                args=(child_conn, map_pool, stage, seed + i * 97),
+                daemon=True,
+            )
+            proc.start()
+            child_conn.close()
+            self._conns.append(parent_conn)
+            self._procs.append(proc)
+
+    def reset(self) -> tuple[dict[str, np.ndarray], np.ndarray]:
+        for c in self._conns:
+            c.send(("reset", None))
+        results = [c.recv() for c in self._conns]
+        obs_list = [r[0] for r in results]
+        aux_list = [r[1] for r in results]
+        return _stack_obs(obs_list), np.stack(aux_list, axis=0)
+
+    def step(self, actions: np.ndarray) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, np.ndarray, list[dict]]:
+        for i, c in enumerate(self._conns):
+            c.send(("step", actions[i]))
+        results = [c.recv() for c in self._conns]
+        obs = _stack_obs([r[0] for r in results])
+        rewards = np.array([r[1] for r in results], dtype=np.float32)
+        dones = np.array([r[2] for r in results], dtype=np.float32)
+        aux = np.stack([r[3] for r in results], axis=0)
+        infos = [r[4] for r in results]
+        return obs, rewards, dones, aux, infos
+
+    def set_stage(self, stage: CurriculumStage, map_pool: dict[int, list[tuple[str, str]]] | None = None) -> None:
+        for c in self._conns:
+            c.send(("set_stage", (stage, map_pool)))
+        for c in self._conns:
+            c.recv()
+
+    def close(self) -> None:
+        for c in self._conns:
+            try:
+                c.send(("close", None))
+            except OSError:
+                pass
+        for p in self._procs:
+            p.join(timeout=3)
+            if p.is_alive():
+                p.kill()
+
+
+def _stack_obs(obs_list: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
+    keys = obs_list[0].keys()
+    return {k: np.stack([o[k] for o in obs_list], axis=0) for k in keys}

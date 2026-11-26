@@ -1,0 +1,81 @@
+# DevForge "Can It Play DOOM?" — Engineering Notes
+
+Contract version observed: `1.0.0-draft` (`doom_env.CONTRACT_VERSION`).
+
+---
+
+## 1. Environment & Agent Contract
+
+### Entry Point (`submission/agent.py`)
+- Class `DoomAgent`:
+  - `__init__(self, observation_space, action_space, device: str)` — called once per evaluation run. Load weights relative to `Path(__file__).resolve().parent` onto `device` (`"cuda"` or `"cpu"`). Warm up model here.
+  - `reset(self) -> None` — called before every map. Must clear ALL recurrent states, spatial memory grids, and internal trackers.
+  - `act(self, observation: dict) -> np.ndarray` — called once per decision step (frame skip = 4 game ticks). Must return an array convertible to `np.ndarray` of shape `(9,)` with integer values in `{0, 1}` (`np.int8`).
+- Engine isolation: Evaluation runs `DoomGame` in a separate process via `doom_env.remote` over a Unix domain socket (no `DoomGame` reference, no `privileged_state()`, no network, repo mounted read-only, scratch `/tmp` only up to 2 GB).
+- Evaluation settings: `freedoom2.wad`, Skill 3 ("Hurt me plenty"), single player, vanilla unmodified ViZDoom `1.3.3`.
+
+### Observation Space (`env/doom_env/spaces.py`)
+`gymnasium.spaces.Dict` with 5 top-level keys:
+
+1. `rgb`: `Box(0, 255, (120, 160, 3), uint8)` — Low-res RGB screen buffer, HUD hidden (`SCREEN_HEIGHT=120, SCREEN_WIDTH=160`).
+2. `depth`: `Box(0, 255, (120, 160), uint8)` — Depth buffer aligned with `rgb`.
+3. `vitals`: `Box(-inf, inf, (17,), float32)` — Player state vector (`VITALS_FIELDS`):
+   - `0`: `health` (0–200)
+   - `1`: `armor` (0–200)
+   - `2`: `selected_weapon` (weapon slot 0–7)
+   - `3`: `selected_weapon_ammo`
+   - `4–7`: `ammo_bullets`, `ammo_shells`, `ammo_rockets`, `ammo_cells`
+   - `8–13`: `key_blue_card`, `key_yellow_card`, `key_red_card`, `key_blue_skull`, `key_yellow_skull`, `key_red_skull` (`0.0`/`1.0`, sticky once picked up)
+   - `14–16`: `vel_forward`, `vel_right`, `vel_up` (velocity in player's ego frame, map units per tic)
+4. `rays`: `Dict` (`NUM_RAYS = 64`, `RAY_RANGE = 1024.0` map units, 360° evenly spaced starting straight ahead = index 0, counter-clockwise so index 16 = 90° left, index 32 = behind):
+   - `distance`: `Box(0.0, 1.0, (64,), float32)` — hit distance / `1024.0` (`1.0` = nothing hit within 1024 units).
+   - `hit_type`: `MultiDiscrete([6] * 64)` — `0` none, `1` wall, `2` door, `3` locked_door, `4` enemy, `5` item.
+   - Note: rays stop at movement-blocking walls/steps (>24 up) / low openings (<56 high), closed doors (open doors let rays pass), alive monsters, and items. Corpses/decorations/projectiles do not stop rays.
+5. `visible_entities`: `Dict` (`MAX_ENTITIES = 32`, 90° horizontal FOV + line-of-sight up to 4096 units, sorted nearest-first, zero-padded):
+   - `features`: `Box(-inf, inf, (32, 5), float32)` — `[distance / 1024.0, sin(rel_angle), cos(rel_angle), rel_vel_forward, rel_vel_right]`. `rel_angle` is 0 ahead, positive left. Velocities are `(entity_vel - player_vel)` in player's ego frame (map units/tic).
+   - `entity_type`: `MultiDiscrete([12] * 32)` — `0`: `pad`, `1`: `enemy_melee`, `2`: `enemy_hitscan`, `3`: `enemy_projectile`, `4`: `projectile`, `5`: `health`, `6`: `armor`, `7`: `ammo`, `8`: `weapon`, `9`: `key`, `10`: `barrel`, `11`: `other`.
+   - `mask`: `MultiBinary(32)` — `1` = valid entity, `0` = padding.
+
+### Action Space (`env/doom_env/spaces.py`)
+`gymnasium.spaces.MultiBinary(9)` (`BUTTONS` order):
+- `0`: `MOVE_FORWARD`
+- `1`: `MOVE_BACKWARD`
+- `2`: `MOVE_LEFT` (strafe)
+- `3`: `MOVE_RIGHT` (strafe)
+- `4`: `TURN_LEFT`
+- `5`: `TURN_RIGHT`
+- `6`: `ATTACK`
+- `7`: `USE` (doors, switches — edge-triggered on button-down! Holding across steps presses only once; pressing on an already-opening door reverses it!)
+- `8`: `SELECT_NEXT_WEAPON` (edge-triggered on button-down)
+
+### Timing & Tick Rules
+- `FRAME_SKIP = 4` game ticks per `act()` call (at 35 ticks/sec = 8.75 decisions/sec, ~114 ms of game time per decision).
+- Episode tick cap: 2,100–4,200 ticks (525–1,050 decisions).
+- Notice on `USE`: because `USE` is edge-triggered and toggles moving doors, the policy/memory must observe whether `USE` was pressed on the previous step (previous action embedding) and wait ~1–2 seconds (~9–18 steps) or observe door opening via rays rather than spamming `USE`.
+
+### Hard Limits & Timeouts (`env/doom_env/limits.py`)
+- `MAX_REPO_BYTES = 1 GB` (tracked files incl. Git LFS).
+- `INIT_TIMEOUT_S = 60.0 s`
+- `RESET_TIMEOUT_S = 10.0 s`
+- `FIRST_ACT_TIMEOUT_S = 10.0 s` (per map)
+- `ACT_TIMEOUT_S = 5.0 s` (subsequent steps)
+- `AGENT_MS_PER_STEP = 40.0 ms` average compute budget per decision step (e.g. 21 s for 2,100-tick map).
+- `MAX_VRAM_MB = 2048 MB`
+- `MAX_RAM_MB = 8192 MB`
+- `CPU_THREADS = 1` (`OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`).
+- Base image includes Python 3.13, `vizdoom==1.3.3`, `gymnasium==1.4.0`, `torch==2.15.0`, `numpy==2.5.5`, `scipy==1.18.1`, `opencv-python-headless==5.1.0.95`, `einops==0.8.2`, `tensorboard==2.21.0`, `tqdm==4.70.1`.
+
+---
+
+## 2. Phase Log & Architecture Decisions
+
+### Phase 0: Baseline Validation & Tooling
+- Untouched template `validate.py` PASSED (agent time 0.1s of 21.0s budget, p50 0.2 ms).
+- `tests/test_env.py` passed 17/17 tests.
+- Measured ViZDoom `TURN_LEFT` / `TURN_RIGHT` angular velocity via `privileged_state()["angle"]`: steady-state `14.0625 deg` (`0.2454 rad`) per 4-tick step.
+- Built `RayMemNet` (`models/raymem.py`):
+  - `use_grid=False` (Phase 1 baseline): `595,422` params, `0.28 ms` mean / `0.32 ms` p95 on 1 CPU thread.
+  - `use_grid=True` (Phase 2+ full RayMem-Net): `692,302` params, `0.58 ms` mean / `0.63 ms` p95 on 1 CPU thread.
+  - Depth CNN skipped after verifying ray+entity+vitals+grid already achieve <0.6 ms/step and avoid rendering overhead (`render_buffers=False` during training).
+- Built procedural UDMF map generator (`training/mapgen.py`) for Tiers 1–4 + held-out evaluation split (`seed_offset=90000`) + Freedoom2 MAP01-03 inclusion in Tier 4.
+- Built custom recurrent PPO + RND + count-based grid exploration (`training/ppo.py`, `training/envs.py`, `training/curriculum.py`, `training/train.py`, `training/eval.py`).
