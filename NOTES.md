@@ -86,3 +86,13 @@ Contract version observed: `1.0.0-draft` (`doom_env.CONTRACT_VERSION`).
 - Held-out Tier 1 eval: `75.0%–100.0%` exit rate, `12.8–13.8` cells, `0.50–1.50` kills, `56.2–63.2` damage taken.
 - 1-CPU latency: `0.29 ms` mean, `0.36 ms` p95, `0.46 ms` max.
 - Exported `submission/weights/raymem.pt` (2.3 MB via Git LFS).
+
+### Phase 2: Spatial Grid Memory + RND Ablation (Stage 2: Multi-Room Exploration)
+- Resumed from `phase1_combat/best.pt` and compared 80k-step Stage 2 runs on held-out T1 & T2 maps:
+  - **No-grid / No-RND ablation (`phase2_ablate_nogrid`, 595,422 params, 0.28 ms):**
+    - T1 held-out: `50.0%` exit, `22.5` cells, `2.00` kills, `88.8` dmg.
+    - T2 held-out: `0.0%` exit, `1.50` doors, `15.8` cells, `0.75` kills, `79.8` dmg (`composite=11.94`).
+  - **RayMem-Net (`phase2_grid_rnd`, `SpatialGridMemory` 32×32×6 + RND, 692,302 params, 0.61 ms mean / 0.66 ms p95):**
+    - T1 held-out: `75.0%` exit, `22.2` cells, `1.75` kills, `89.2` dmg.
+    - T2 held-out: `0.0%` exit, `2.00` doors, `20.0` cells (+26.6%), `1.25` kills, `51.5` dmg (-35.5% damage taken) (`composite=18.13`, +51.8% over no-grid).
+- Diagnosis from Phase 2: policy entropy stayed high (`~5.95 / 6.24`) due to `entropy_start=0.035..0.012` over 9 binary actions, causing overly noisy `USE`/`MOVE` toggling in multi-room corridors. Lowering entropy schedule (`0.010 -> 0.002`) for Phase 2 polish + Phase 3/4.

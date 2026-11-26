@@ -27,8 +27,8 @@ STAGES: dict[int, CurriculumStage] = {
         episode_ticks=1400,
         rnd_coef=0.02,
         count_bonus=0.10,
-        entropy_start=0.04,
-        entropy_end=0.015,
+        entropy_start=0.015,
+        entropy_end=0.003,
     ),
     2: CurriculumStage(
         name="multi_room_explore",
@@ -38,8 +38,8 @@ STAGES: dict[int, CurriculumStage] = {
         episode_ticks=2100,
         rnd_coef=0.04,
         count_bonus=0.15,
-        entropy_start=0.035,
-        entropy_end=0.012,
+        entropy_start=0.010,
+        entropy_end=0.002,
     ),
     3: CurriculumStage(
         name="keycard_locked_door",
@@ -49,8 +49,8 @@ STAGES: dict[int, CurriculumStage] = {
         episode_ticks=2800,
         rnd_coef=0.04,
         count_bonus=0.15,
-        entropy_start=0.03,
-        entropy_end=0.010,
+        entropy_start=0.008,
+        entropy_end=0.0015,
     ),
     4: CurriculumStage(
         name="full_gauntlet",
@@ -60,7 +60,7 @@ STAGES: dict[int, CurriculumStage] = {
         episode_ticks=3500,
         rnd_coef=0.03,
         count_bonus=0.12,
-        entropy_start=0.025,
-        entropy_end=0.008,
+        entropy_start=0.006,
+        entropy_end=0.001,
     ),
 }
