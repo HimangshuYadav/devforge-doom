@@ -96,7 +96,7 @@ def compute_composite_score(tier_metrics: dict[int, dict[str, float]], active_ti
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", type=str, default="phase1_combat")
-    ap.add_argument("--stage", type=int, default=1, choices=[1, 2, 3, 4])
+    ap.add_argument("--stage", type=int, default=1, choices=[1, 2, 3, 4, 5])
     ap.add_argument("--auto-curriculum", action="store_true", help="Advance stages automatically over training")
     ap.add_argument("--use-grid", action="store_true", default=False)
     ap.add_argument("--use-rnd", action="store_true", default=False)
