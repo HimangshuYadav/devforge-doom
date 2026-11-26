@@ -84,8 +84,8 @@ class DoomAgent:
         }
 
         logits, _, _, _, next_state = self.model.step(obs_t, self._state)
-        probs = torch.sigmoid(logits[0] / self.temperature).cpu()
-        act_t = torch.bernoulli(probs, generator=self.rng_gen)
+        dist = self.model.make_dist(logits[0], temperature=self.temperature)
+        act_t = dist.sample().cpu()
         next_state["prev_action"] = act_t.to(self.device).unsqueeze(0)
         self._state = next_state
         return act_t.numpy().astype(np.int8)

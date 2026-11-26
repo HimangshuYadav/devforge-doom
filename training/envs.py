@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import json
 import math
 import multiprocessing as mp
+from pathlib import Path
 import random
 from typing import Any
 
@@ -14,6 +16,7 @@ from doom_env import make_env
 from doom_env.sensors import PLAYER_HEIGHT, RAY_LOCKED
 
 from .curriculum import CurriculumStage
+from .mapgen import compute_subgoal_bfs
 
 
 def _extract_compact_obs(obs: dict) -> dict[str, np.ndarray]:
@@ -59,6 +62,11 @@ class ShapedDoomWorkerEnv:
         self._locked_seen_ttl = 0
         self._saw_key_ep = False
         self._saw_locked_ep = False
+        self._meta_cache: dict[str, dict[str, list[str]]] = {}
+        self._bfs_cache: dict[tuple[str, str, tuple[bool, bool, bool]], list[list[int]] | None] = {}
+        self._cur_wad = ""
+        self._cur_map = ""
+        self._prev_bfs_dist: float | None = None
 
     def set_stage(self, stage: CurriculumStage, map_pool: dict[int, list[tuple[str, str]]] | None = None) -> None:
         self.stage = stage
@@ -109,15 +117,40 @@ class ShapedDoomWorkerEnv:
         self._locked_seen_ttl = 24 if locked_now else max(0, self._locked_seen_ttl - 1)
         return np.array([float(self._key_seen_ttl > 0), float(self._locked_seen_ttl > 0)], dtype=np.float32)
 
+    def _lookup_subgoal_dist(self, wad: str, map_name: str, st: dict) -> float | None:
+        meta_path = Path(wad).with_suffix(".meta.json")
+        if wad not in self._meta_cache:
+            if meta_path.is_file():
+                self._meta_cache[wad] = json.loads(meta_path.read_text())
+            else:
+                self._meta_cache[wad] = {}
+        grid = self._meta_cache[wad].get(map_name)
+        if not grid:
+            return None
+        keys = st["keys"]  # blue, yellow, red, ...
+        key_state = (bool(keys[2] > 0.5 or keys[5] > 0.5), bool(keys[0] > 0.5 or keys[3] > 0.5), bool(keys[1] > 0.5 or keys[4] > 0.5))
+        ckey = (wad, map_name, key_state)
+        if ckey not in self._bfs_cache:
+            self._bfs_cache[ckey] = compute_subgoal_bfs(grid, *key_state)
+        table = self._bfs_cache[ckey]
+        rows, cols = len(grid), len(grid[0])
+        c = max(0, min(cols - 1, int(st["x"] // 64.0)))
+        r = max(0, min(rows - 1, rows - 1 - int(st["y"] // 64.0)))
+        d = table[r][c]
+        return None if d >= 9999 else float(d)
+
     def reset(self) -> tuple[dict[str, np.ndarray], np.ndarray]:
         tier, wad, map_name = self._sample_map()
         self._cur_tier = tier
+        self._cur_wad = wad
+        self._cur_map = map_name
         self._env = self._get_env(wad, map_name, self.stage.episode_ticks)
         obs, _ = self._env.reset(seed=self.rng.randint(0, 2**30))
         st = self._env.privileged_state()
 
         self._prev_state = st
         self._prev_damage_dealt = self._read_damage_dealt()
+        self._prev_bfs_dist = self._lookup_subgoal_dist(wad, map_name, st)
         self._opened_doors = set()
         if st["door_lock"] is not None and st["sector_ceiling"] is not None:
             for sid, lock in enumerate(st["door_lock"]):
@@ -225,6 +258,13 @@ class ShapedDoomWorkerEnv:
         moved = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
         if moved < 4.0:
             reward -= 0.025
+
+        # Potential-based BFS subgoal shaping (training-only dense breadcrumbs across rooms/keys/doors)
+        cur_bfs_dist = self._lookup_subgoal_dist(self._cur_wad, self._cur_map, st)
+        if cur_bfs_dist is not None and self._prev_bfs_dist is not None and keys_now == keys_prev:
+            delta_bfs = np.clip(self._prev_bfs_dist - cur_bfs_dist, -2.0, 2.0)
+            reward += 0.22 * float(delta_bfs)
+        self._prev_bfs_dist = cur_bfs_dist
 
         self._prev_state = st
         self._prev_damage_dealt = dmg_dealt_now

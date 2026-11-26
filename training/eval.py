@@ -71,11 +71,11 @@ def evaluate_on_maps(
                 batched = {k: v[None, ...] for k, v in compact.items()}
                 t_obs = obs_numpy_to_torch(batched, device)
                 logits, _, _, _, next_state = model.step(t_obs, state)
-                probs = torch.sigmoid(logits[0])
+                dist = model.make_dist(logits[0])
                 if deterministic:
-                    act_t = (probs >= 0.5).float()
+                    act_t = dist.mode() if hasattr(dist, "mode") else (dist.probs >= 0.5).float()
                 else:
-                    act_t = torch.bernoulli(probs)
+                    act_t = dist.sample()
                 next_state["prev_action"] = act_t.unsqueeze(0)
                 state = next_state
                 action = act_t.cpu().numpy().astype(np.int8)
@@ -136,13 +136,13 @@ def benchmark_cpu_latency(model: RayMemNet, num_steps: int = 500) -> dict[str, f
     state = cpu_model.init_state(1, torch.device("cpu"))
     for _ in range(20):
         logits, _, _, _, state = cpu_model.step(dummy, state)
-        state["prev_action"] = (torch.sigmoid(logits) > 0.5).float()
+        state["prev_action"] = cpu_model.make_dist(logits).sample()
 
     times_ms = []
     for _ in range(num_steps):
         t0 = time.perf_counter()
         logits, _, _, _, state = cpu_model.step(dummy, state)
-        act = (torch.sigmoid(logits) > 0.5).float()
+        act = cpu_model.make_dist(logits).sample()
         state["prev_action"] = act
         _ = act[0].numpy().astype(np.int8)
         times_ms.append((time.perf_counter() - t0) * 1000.0)

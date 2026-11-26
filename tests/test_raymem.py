@@ -8,8 +8,8 @@ import random
 import numpy as np
 import torch
 
-from models.raymem import RayMemConfig, RayMemNet, SpatialGridMemory
-from training.mapgen import generate_tier_map, grid_to_udmf
+from models.raymem import FactoredActionDist, RayMemConfig, RayMemNet, SpatialGridMemory
+from training.mapgen import compute_subgoal_bfs, generate_tier_map, grid_to_udmf
 
 
 def _dummy_obs(batch_size: int = 2) -> dict[str, torch.Tensor]:
@@ -29,13 +29,43 @@ def test_raymem_no_nan_with_empty_entities():
         state = model.init_state(2, torch.device("cpu"))
         obs = _dummy_obs(2)
         logits, val, aux, fused, next_state = model.step(obs, state)
-        assert logits.shape == (2, 9)
+        assert logits.shape == (2, 12)
         assert val.shape == (2,)
         assert aux.shape == (2, 2)
         assert torch.isfinite(logits).all()
         assert torch.isfinite(val).all()
         assert torch.isfinite(aux).all()
         assert torch.isfinite(fused).all()
+
+
+def test_factored_action_dist_never_cancels():
+    logits = torch.randn(32, 12)
+    dist = FactoredActionDist(logits)
+    act = dist.sample()
+    assert act.shape == (32, 9)
+    assert ((act[:, 0] + act[:, 1]) <= 1.0).all()
+    assert ((act[:, 2] + act[:, 3]) <= 1.0).all()
+    assert ((act[:, 4] + act[:, 5]) <= 1.0).all()
+    lp = dist.log_prob(act)
+    ent = dist.entropy()
+    assert lp.shape == (32,) and torch.isfinite(lp).all()
+    assert ent.shape == () or ent.shape == (32,)
+
+
+def test_subgoal_bfs_key_then_exit():
+    grid = [
+        "#######",
+        "#P.r.R#",
+        "#####.#",
+        "#....E#",
+        "#######",
+    ]
+    d_nokey = compute_subgoal_bfs(grid, has_r=False, has_b=False, has_y=False)
+    d_withkey = compute_subgoal_bfs(grid, has_r=True, has_b=False, has_y=False)
+    # Without key, player at (1,1) is guided to red key at (1,3) -> dist = 2
+    assert d_nokey[1][1] == 2 and d_nokey[1][3] == 0
+    # With key, player at (1,3) is guided through R(1,5) to E(3,5) -> dist = 4
+    assert d_withkey[1][3] == 4 and d_withkey[3][5] == 0
 
 
 def test_spatial_grid_forward_shift_and_turn():

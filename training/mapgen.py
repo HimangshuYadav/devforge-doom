@@ -389,7 +389,74 @@ def _carve_grid_rooms(
     for a, b in edges:
         connect(a, b, allow_door=True)
 
+    # Add occasional extra loop edges in Tier 2/4 if requested (handled via helper)
     return canvas, rooms, door_coords
+
+
+def compute_subgoal_bfs(grid: list[str], has_r: bool, has_b: bool, has_y: bool) -> list[list[int]]:
+    """Compute BFS shortest-path steps to the active subgoal (exit if reachable, else nearest reachable unheld key).
+
+    Used ONLY for training-time potential-based reward shaping; unreachable cells have distance 9999.
+    """
+    from collections import deque
+
+    rows, cols = len(grid), len(grid[0])
+    locked_ok = {
+        "R": has_r,
+        "B": has_b,
+        "Y": has_y,
+    }
+    needed_keys = set()
+    if not has_r:
+        needed_keys.add("r")
+    if not has_b:
+        needed_keys.add("b")
+    if not has_y:
+        needed_keys.add("y")
+
+    def passable(ch: str) -> bool:
+        if ch == "#":
+            return False
+        if ch in locked_ok:
+            return locked_ok[ch]
+        return True
+
+    def bfs_from(sources: list[tuple[int, int]]) -> list[list[int]]:
+        dist = [[9999] * cols for _ in range(rows)]
+        q: deque[tuple[int, int]] = deque()
+        for r, c in sources:
+            dist[r][c] = 0
+            q.append((r, c))
+        while q:
+            r, c = q.popleft()
+            d1 = dist[r][c] + 1
+            for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < rows and 0 <= nc < cols and dist[nr][nc] == 9999 and passable(grid[nr][nc]):
+                    dist[nr][nc] = d1
+                    q.append((nr, nc))
+        return dist
+
+    exits = [(r, c) for r in range(rows) for c in range(cols) if grid[r][c] == "E"]
+    dist_exit = bfs_from(exits)
+
+    # Check if exit is reachable from player start or any floor cell that has keys
+    # If exit is reachable from player start (or generally if all keys are held / no needed key blocks exit),
+    # prefer exit wherever finite; for cells cut off from exit, guide to nearest reachable needed key!
+    key_cells = [(r, c) for r in range(rows) for c in range(cols) if grid[r][c] in needed_keys]
+    if not key_cells:
+        return dist_exit
+
+    dist_keys = bfs_from(key_cells)
+    out = [[9999] * cols for _ in range(rows)]
+    for r in range(rows):
+        for c in range(cols):
+            # If exit is reachable from (r, c), go to exit; otherwise go to nearest reachable needed key!
+            if dist_exit[r][c] < 9999:
+                out[r][c] = dist_exit[r][c]
+            else:
+                out[r][c] = dist_keys[r][c]
+    return out
 
 
 def generate_tier_map(tier: int, rng: random.Random, auto_open_doors: bool = False) -> tuple[list[str], int]:
@@ -622,7 +689,9 @@ def build_map_pack(
     prefix: str = "train",
     auto_open_doors: bool = False,
 ) -> dict[int, list[tuple[str, str]]]:
-    """Generate PWADs on disk and return {tier: [(wad_path, map_name), ...]}."""
+    """Generate PWADs (plus sidecar .meta.json grids for training BFS shaping) and return {tier: [(wad, map)]}."""
+    import json
+
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     pool: dict[int, list[tuple[str, str]]] = {}
@@ -630,13 +699,16 @@ def build_map_pack(
     for tier in tiers:
         wad_path = out_root / f"{prefix}_tier{tier}.wad"
         maps: dict[str, tuple[list[str], int]] = {}
+        meta: dict[str, list[str]] = {}
         entries: list[tuple[str, str]] = []
         for i in range(maps_per_tier):
             mname = f"MAP{i + 1:02d}"
             rng = random.Random(seed_offset + tier * 1000 + i)
             grid, ang = generate_tier_map(tier, rng, auto_open_doors=auto_open_doors)
             maps[mname] = (grid, ang)
+            meta[mname] = grid
             entries.append((str(wad_path), mname))
         write_grid_wad(wad_path, maps)
+        (out_root / f"{prefix}_tier{tier}.meta.json").write_text(json.dumps(meta))
         pool[tier] = entries
     return pool

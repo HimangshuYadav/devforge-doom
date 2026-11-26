@@ -293,9 +293,13 @@ class PPOTrainer:
                 logits, values, aux_logits, fused = self.model.forward_sequence(
                     obs_mb, prev_act_mb, h0_mb, done_mb, grid_mb
                 )
-                dist = torch.distributions.Bernoulli(logits=logits)
-                new_logp = dist.log_prob(act_mb).sum(dim=-1)
-                entropy = dist.entropy().sum(dim=-1).mean()
+                dist = self.model.make_dist(logits)
+                if self.model.cfg.factored_policy:
+                    new_logp = dist.log_prob(act_mb)
+                    entropy = dist.entropy().mean()
+                else:
+                    new_logp = dist.log_prob(act_mb).sum(dim=-1)
+                    entropy = dist.entropy().sum(dim=-1).mean()
 
                 logratio = new_logp - old_logp_mb
                 ratio = logratio.exp()

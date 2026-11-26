@@ -74,8 +74,7 @@ def record_episode(
         compact = _extract_compact_obs(obs)
         batched = {k: v[None, ...] for k, v in compact.items()}
         logits, val, _, _, next_state = model.step(obs_numpy_to_torch(batched, device), state)
-        probs = torch.sigmoid(logits[0] / 0.85)
-        act_t = torch.bernoulli(probs)
+        act_t = model.make_dist(logits[0], temperature=0.85).sample()
         next_state["prev_action"] = act_t.unsqueeze(0)
         state = next_state
         action = act_t.cpu().numpy().astype(np.int8)
@@ -195,7 +194,7 @@ def serve_live(
                 compact = _extract_compact_obs(obs)
                 batched = {k: v[None, ...] for k, v in compact.items()}
                 logits, val, _, _, next_state = model.step(obs_numpy_to_torch(batched, device), state)
-                act_t = torch.bernoulli(torch.sigmoid(logits[0] / 0.85))
+                act_t = model.make_dist(logits[0], temperature=0.85).sample()
                 next_state["prev_action"] = act_t.unsqueeze(0)
                 state = next_state
                 action = act_t.cpu().numpy().astype(np.int8)

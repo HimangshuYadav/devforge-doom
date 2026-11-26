@@ -51,6 +51,25 @@ def load_compatible_weights(model: RayMemNet, ckpt_path: str | Path) -> None:
             # Expand GRU input weights cleanly (preserve ray+vitals+entity columns, zero/small-init grid cols)
             dst[k][:, : src[k].shape[1]] = src[k]
             loaded.append(f"{k} (expanded {src[k].shape[1]}->{v.shape[1]})")
+        elif k == "policy_head.2.weight" and src[k].shape == (9, 128) and v.shape == (12, 128):
+            # Map old MultiBinary(9) output layer into factored (12) output layer cleanly
+            dst[k][1] = src[k][0]
+            dst[k][2] = src[k][1]
+            dst[k][4] = src[k][2]
+            dst[k][5] = src[k][3]
+            dst[k][7] = src[k][4]
+            dst[k][8] = src[k][5]
+            dst[k][9:12] = src[k][6:9]
+            loaded.append(f"{k} (factored 9->12)")
+        elif k == "policy_head.2.bias" and src[k].shape == (9,) and v.shape == (12,):
+            dst[k][1] = src[k][0]
+            dst[k][2] = src[k][1]
+            dst[k][4] = src[k][2]
+            dst[k][5] = src[k][3]
+            dst[k][7] = src[k][4]
+            dst[k][8] = src[k][5]
+            dst[k][9:12] = src[k][6:9]
+            loaded.append(f"{k} (factored 9->12)")
     model.load_state_dict(dst)
     print(f"[resume] Loaded {len(loaded)} tensors from {ckpt_path}")
 
@@ -84,7 +103,7 @@ def main():
     ap.add_argument("--total-steps", type=int, default=200_000)
     ap.add_argument("--num-envs", type=int, default=8)
     ap.add_argument("--rollout-steps", type=int, default=128)
-    ap.add_argument("--seq-len", type=int, default=16)
+    ap.add_argument("--seq-len", type=int, default=32)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--maps-per-tier", type=int, default=16)
     ap.add_argument("--eval-interval", type=int, default=40_000)
@@ -110,12 +129,12 @@ def main():
         maps_dir, tiers=(1, 2, 3, 4), maps_per_tier=4, seed_offset=90000, prefix="eval_heldout", auto_open_doors=False
     )
 
-    # Optionally include Freedoom2 MAP01-MAP05 in Tier 4 pool for real Doom geometry diversity
+    # Optionally include Freedoom2 MAP01-MAP06 (leaving MAP04 unseen!) in Tier 4 pool
     try:
         import vizdoom as vd
         freedoom_wad = os.path.join(os.path.dirname(vd.__file__), "freedoom2.wad")
         if Path(freedoom_wad).is_file():
-            for m in ("MAP01", "MAP02", "MAP03"):
+            for m in ("MAP01", "MAP02", "MAP03", "MAP05", "MAP06"):
                 train_pool_normal[4].append((freedoom_wad, m))
     except Exception:
         pass
@@ -200,9 +219,9 @@ def main():
                 with torch.no_grad():
                     obs_t = obs_numpy_to_torch(obs_np, device)
                     logits, value, _, fused, next_state = model.step(obs_t, state)
-                    dist = torch.distributions.Bernoulli(logits=logits)
+                    dist = model.make_dist(logits)
                     act_t = dist.sample()
-                    logp_t = dist.log_prob(act_t).sum(dim=-1)
+                    logp_t = dist.log_prob(act_t) if model.cfg.factored_policy else dist.log_prob(act_t).sum(dim=-1)
                     next_state["prev_action"] = act_t
 
                     int_rew = (

@@ -18,11 +18,94 @@ VITALS_DIM = 17
 NUM_ENTITY_TYPES = 12
 ENTITY_FEAT_DIM = 5
 ACTION_DIM = 9
+ACTION_LOGIT_DIM = 12  # 3 (move) + 3 (strafe) + 3 (turn) + 3 (attack, use, next_weapon)
 FRAME_SKIP = 4
 
 # Calibrated ViZDoom steady-state turn angle per 4-tic step when TURN_LEFT / TURN_RIGHT is held
 # (measured via doom_env.privileged_state()["angle"]: 14.0625 deg/step).
 DEFAULT_TURN_STEP_RAD = math.radians(14.0625)
+
+
+class FactoredActionDist:
+    """Factored distribution over DOOM's MultiBinary(9) buttons without self-cancelling moves.
+
+    Logits layout (12):
+      [0:3]  -> move:   0=none, 1=MOVE_FORWARD, 2=MOVE_BACKWARD
+      [3:6]  -> strafe: 0=none, 1=MOVE_LEFT,    2=MOVE_RIGHT
+      [6:9]  -> turn:   0=none, 1=TURN_LEFT,    2=TURN_RIGHT
+      [9:12] -> binary: ATTACK, USE, SELECT_NEXT_WEAPON
+    """
+
+    def __init__(self, logits: torch.Tensor, temperature: float = 1.0):
+        scaled = logits / temperature
+        self.move = torch.distributions.Categorical(logits=scaled[..., 0:3])
+        self.strafe = torch.distributions.Categorical(logits=scaled[..., 3:6])
+        self.turn = torch.distributions.Categorical(logits=scaled[..., 6:9])
+        self.binary = torch.distributions.Bernoulli(logits=scaled[..., 9:12])
+
+    def _indices_to_multibinary(
+        self,
+        m: torch.Tensor,
+        s: torch.Tensor,
+        t: torch.Tensor,
+        b: torch.Tensor,
+    ) -> torch.Tensor:
+        out = torch.zeros(*m.shape, ACTION_DIM, device=m.device, dtype=torch.float32)
+        out[..., 0] = (m == 1).float()
+        out[..., 1] = (m == 2).float()
+        out[..., 2] = (s == 1).float()
+        out[..., 3] = (s == 2).float()
+        out[..., 4] = (t == 1).float()
+        out[..., 5] = (t == 2).float()
+        out[..., 6:9] = b
+        return out
+
+    @staticmethod
+    def multibinary_to_indices(actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        def pair_to_idx(pos: torch.Tensor, neg: torch.Tensor) -> torch.Tensor:
+            idx = torch.zeros_like(pos, dtype=torch.long)
+            idx = torch.where((pos > 0.5) & (neg <= 0.5), torch.ones_like(idx), idx)
+            idx = torch.where((neg > 0.5) & (pos <= 0.5), torch.full_like(idx, 2), idx)
+            return idx
+
+        m = pair_to_idx(actions[..., 0], actions[..., 1])
+        s = pair_to_idx(actions[..., 2], actions[..., 3])
+        t = pair_to_idx(actions[..., 4], actions[..., 5])
+        b = actions[..., 6:9].float()
+        return m, s, t, b
+
+    def sample(self) -> torch.Tensor:
+        return self._indices_to_multibinary(
+            self.move.sample(),
+            self.strafe.sample(),
+            self.turn.sample(),
+            self.binary.sample(),
+        )
+
+    def mode(self) -> torch.Tensor:
+        return self._indices_to_multibinary(
+            self.move.logits.argmax(dim=-1),
+            self.strafe.logits.argmax(dim=-1),
+            self.turn.logits.argmax(dim=-1),
+            (self.binary.probs >= 0.5).float(),
+        )
+
+    def log_prob(self, actions: torch.Tensor) -> torch.Tensor:
+        m, s, t, b = self.multibinary_to_indices(actions)
+        return (
+            self.move.log_prob(m)
+            + self.strafe.log_prob(s)
+            + self.turn.log_prob(t)
+            + self.binary.log_prob(b).sum(dim=-1)
+        )
+
+    def entropy(self) -> torch.Tensor:
+        return (
+            self.move.entropy()
+            + self.strafe.entropy()
+            + self.turn.entropy()
+            + self.binary.entropy().sum(dim=-1)
+        )
 
 
 @dataclass
@@ -34,10 +117,11 @@ class RayMemConfig:
     gru_hidden_dim: int = 256
     use_grid: bool = True
     grid_size: int = 32
-    grid_cell_size: float = 64.0  # 32 * 64 = 2048 units (+/- 1024 around player)
+    grid_cell_size: float = 80.0  # 32 * 80 = 2560 units (+/- 1280 around player)
     grid_channels: int = 6  # free/visited, wall, door, locked_door, item/key, enemy
     turn_step_rad: float = DEFAULT_TURN_STEP_RAD
-    use_depth: bool = False  # optional tiny depth CNN if latency allows
+    use_depth: bool = False
+    factored_policy: bool = True
 
 
 def _ortho_init(module: nn.Module, gain: float = math.sqrt(2.0)) -> None:
@@ -52,7 +136,7 @@ class RayEncoder(nn.Module):
 
     def __init__(self, out_dim: int = 128):
         super().__init__()
-        in_ch = 2 + NUM_RAY_TYPES  # distance, (1 - distance), 6 hit types
+        in_ch = 2 + NUM_RAY_TYPES
         self.conv = nn.Sequential(
             nn.Conv1d(in_ch, 32, kernel_size=5, padding=2, padding_mode="circular"),
             nn.SiLU(),
@@ -71,11 +155,10 @@ class RayEncoder(nn.Module):
         self.apply(_ortho_init)
 
     def forward(self, distance: torch.Tensor, hit_type: torch.Tensor) -> torch.Tensor:
-        # distance: (B, 64) float32 in [0, 1], hit_type: (B, 64) long in [0, 5]
         onehot = F.one_hot(hit_type.clamp(0, NUM_RAY_TYPES - 1), NUM_RAY_TYPES).float()
         prox = (1.0 - distance).clamp(0.0, 1.0).unsqueeze(-1)
-        x = torch.cat([distance.unsqueeze(-1), prox, onehot], dim=-1)  # (B, 64, 8)
-        x = x.transpose(1, 2).contiguous()  # (B, 8, 64)
+        x = torch.cat([distance.unsqueeze(-1), prox, onehot], dim=-1)
+        x = x.transpose(1, 2).contiguous()
         feat = self.conv(x).flatten(1)
         return self.proj(feat)
 
@@ -85,19 +168,12 @@ class VitalsEncoder(nn.Module):
 
     def __init__(self, out_dim: int = 64):
         super().__init__()
-        # Scales map raw Doom quantities to ~[0, 1] or [-1, 1]
         scales = torch.tensor(
             [
-                100.0,  # health
-                100.0,  # armor
-                7.0,    # selected_weapon
-                50.0,   # selected_weapon_ammo
-                200.0,  # ammo_bullets
-                50.0,   # ammo_shells
-                50.0,   # ammo_rockets
-                300.0,  # ammo_cells
-                1.0, 1.0, 1.0, 1.0, 1.0, 1.0,  # 6 keycard/skull flags
-                20.0, 20.0, 20.0,  # vel_forward, vel_right, vel_up
+                100.0, 100.0, 7.0, 50.0,
+                200.0, 50.0, 50.0, 300.0,
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                20.0, 20.0, 20.0,
             ],
             dtype=torch.float32,
         )
@@ -114,8 +190,7 @@ class VitalsEncoder(nn.Module):
 
     def forward(self, vitals: torch.Tensor, prev_action: torch.Tensor) -> torch.Tensor:
         v = vitals / self.vitals_scale
-        x = torch.cat([v, prev_action], dim=-1)
-        return self.net(x)
+        return self.net(torch.cat([v, prev_action], dim=-1))
 
 
 class EntityEncoder(nn.Module):
@@ -124,9 +199,8 @@ class EntityEncoder(nn.Module):
     def __init__(self, out_dim: int = 64, embed_dim: int = 16, num_heads: int = 2):
         super().__init__()
         self.type_emb = nn.Embedding(NUM_ENTITY_TYPES, embed_dim, padding_idx=0)
-        in_dim = ENTITY_FEAT_DIM + embed_dim
         self.mlp = nn.Sequential(
-            nn.Linear(in_dim, 64),
+            nn.Linear(ENTITY_FEAT_DIM + embed_dim, 64),
             nn.SiLU(),
             nn.Linear(64, 64),
             nn.SiLU(),
@@ -149,27 +223,23 @@ class EntityEncoder(nn.Module):
         entity_type: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        # features: (B, 32, 5), entity_type: (B, 32), mask: (B, 32)
         f = features.clone()
-        f[..., 3:5] = f[..., 3:5] / 20.0  # normalize relative velocities
+        f[..., 3:5] = f[..., 3:5] / 20.0
         emb = self.type_emb(entity_type.clamp(0, NUM_ENTITY_TYPES - 1))
-        h = self.mlp(torch.cat([f, emb], dim=-1))  # (B, 32, 64)
+        h = self.mlp(torch.cat([f, emb], dim=-1))
 
-        valid = mask > 0.5  # (B, 32)
-        has_any = valid.any(dim=-1, keepdim=True)  # (B, 1)
-
-        scores = self.attn_logits(h).transpose(1, 2)  # (B, H, 32)
+        valid = mask > 0.5
+        has_any = valid.any(dim=-1, keepdim=True)
+        scores = self.attn_logits(h).transpose(1, 2)
         scores = scores.masked_fill(~valid.unsqueeze(1), -1e4)
-        weights = torch.softmax(scores, dim=-1)  # (B, H, 32)
-        pooled = torch.bmm(weights, h).reshape(h.shape[0], -1)  # (B, H*64)
-        pooled = pooled * has_any.float()
-        return self.proj(pooled)
+        weights = torch.softmax(scores, dim=-1)
+        pooled = torch.bmm(weights, h).reshape(h.shape[0], -1)
+        return self.proj(pooled * has_any.float())
 
 
 class SpatialGridMemory(nn.Module):
     """Egocentric 32x32x6 occupancy/landmark grid updated from rays, visible entities, and ego motion."""
 
-    # Channel indices
     CH_FREE = 0
     CH_WALL = 1
     CH_DOOR = 2
@@ -180,7 +250,7 @@ class SpatialGridMemory(nn.Module):
     def __init__(
         self,
         grid_size: int = 32,
-        cell_size: float = 64.0,
+        cell_size: float = 80.0,
         out_dim: int = 64,
         turn_step_rad: float = DEFAULT_TURN_STEP_RAD,
     ):
@@ -190,19 +260,16 @@ class SpatialGridMemory(nn.Module):
         self.turn_step_rad = turn_step_rad
         self.half_extent = (grid_size * cell_size) * 0.5
 
-        # Precompute ego coordinates (fwd, left) for every cell center in [-half_extent, +half_extent]
         idx = torch.arange(grid_size, dtype=torch.float32)
-        fwd_1d = (grid_size * 0.5 - 0.5 - idx) * cell_size    # row 0 = +fwd (top)
-        left_1d = (grid_size * 0.5 - 0.5 - idx) * cell_size   # col 0 = +left (left)
+        fwd_1d = (grid_size * 0.5 - 0.5 - idx) * cell_size
+        left_1d = (grid_size * 0.5 - 0.5 - idx) * cell_size
         fwd_grid, left_grid = torch.meshgrid(fwd_1d, left_1d, indexing="ij")
-        self.register_buffer("cell_fwd", fwd_grid.contiguous().clone(), persistent=False)   # (H, W)
-        self.register_buffer("cell_left", left_grid.contiguous().clone(), persistent=False)  # (H, W)
+        self.register_buffer("cell_fwd", fwd_grid.contiguous().clone(), persistent=False)
+        self.register_buffer("cell_left", left_grid.contiguous().clone(), persistent=False)
 
-        # Precompute unit ray angles and normalized radial samples for free-space carving
         ray_angles = torch.arange(NUM_RAYS, dtype=torch.float32) * (2.0 * math.pi / NUM_RAYS)
-        self.register_buffer("ray_cos", torch.cos(ray_angles), persistent=False)  # (64,)
-        self.register_buffer("ray_sin", torch.sin(ray_angles), persistent=False)  # (64,)
-        # 12 samples along each ray from 0.05 to 0.92 of hit distance for free-space marking
+        self.register_buffer("ray_cos", torch.cos(ray_angles), persistent=False)
+        self.register_buffer("ray_sin", torch.sin(ray_angles), persistent=False)
         self.register_buffer("free_fracs", torch.linspace(0.05, 0.92, 12), persistent=False)
 
         self.cnn = nn.Sequential(
@@ -236,57 +303,38 @@ class SpatialGridMemory(nn.Module):
         ent_type: torch.Tensor | None = None,
         ent_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Warp prev_grid by integrated self-motion and splat current ray/entity observations."""
         B = prev_grid.shape[0]
         H = W = self.grid_size
         device = prev_grid.device
 
-        # 1. Self-motion integration over FRAME_SKIP=4 tics
-        # vitals[14]=vel_forward, vitals[15]=vel_right -> left displacement is -vel_right * 4
         df = vitals[:, 14] * FRAME_SKIP
         dl = -vitals[:, 15] * FRAME_SKIP
-        # Action indices: 4=TURN_LEFT (+CCW), 5=TURN_RIGHT (-CW)
         turn_dir = prev_action[:, 4] - prev_action[:, 5]
         dtheta = turn_dir * self.turn_step_rad
 
         cos_t = torch.cos(dtheta)[:, None, None]
         sin_t = torch.sin(dtheta)[:, None, None]
-        f_new = self.cell_fwd.unsqueeze(0)   # (1, H, W)
-        l_new = self.cell_left.unsqueeze(0)  # (1, H, W)
+        f_new = self.cell_fwd.unsqueeze(0)
+        l_new = self.cell_left.unsqueeze(0)
 
         f_old = df[:, None, None] + f_new * cos_t - l_new * sin_t
         l_old = dl[:, None, None] + f_new * sin_t + l_new * cos_t
 
-        # Convert (f_old, l_old) back to grid_sample normalized coordinates in [-1, 1]
-        # col=0 is +half_extent - cell_size/2 (left), col=W-1 is -half_extent + cell_size/2 (right)
-        # In align_corners=False: norm = -coord / half_extent
-        x_norm = -l_old / self.half_extent
-        y_norm = -f_old / self.half_extent
-        sample_grid = torch.stack([x_norm, y_norm], dim=-1)  # (B, H, W, 2)
+        sample_grid = torch.stack([-l_old / self.half_extent, -f_old / self.half_extent], dim=-1)
+        warped = F.grid_sample(prev_grid, sample_grid, mode="bilinear", padding_mode="zeros", align_corners=False)
 
-        warped = F.grid_sample(
-            prev_grid,
-            sample_grid,
-            mode="bilinear",
-            padding_mode="zeros",
-            align_corners=False,
-        )
-
-        # Gentle decay so old uncertain estimates fade; enemies decay faster since they move
-        warped[:, self.CH_FREE] *= 0.995
-        warped[:, self.CH_WALL] *= 0.99
-        warped[:, self.CH_DOOR] *= 0.97
-        warped[:, self.CH_LOCKED] *= 0.985
-        warped[:, self.CH_ITEM] *= 0.98
+        # High persistence on static structure/landmarks so locked doors stay remembered across backtracking
+        warped[:, self.CH_FREE] *= 0.998
+        warped[:, self.CH_WALL] *= 0.999
+        warped[:, self.CH_DOOR] *= 0.995
+        warped[:, self.CH_LOCKED] *= 0.9995
+        warped[:, self.CH_ITEM] *= 0.995
         warped[:, self.CH_ENEMY] *= 0.65
 
-        # 2. Mark player's own cell as visited/free
         center = H // 2
         warped[:, self.CH_FREE, center - 1 : center + 1, center - 1 : center + 1] = 1.0
 
-        # 3. Free-space carving along rays (flat scatter via max/clamp)
-        dist_units = ray_distance * RAY_RANGE  # (B, 64)
-        # (B, 64, S)
+        dist_units = ray_distance * RAY_RANGE
         r_steps = dist_units.unsqueeze(-1) * self.free_fracs.view(1, 1, -1)
         rf = r_steps * self.ray_cos.view(1, NUM_RAYS, 1)
         rl = r_steps * self.ray_sin.view(1, NUM_RAYS, 1)
@@ -295,41 +343,27 @@ class SpatialGridMemory(nn.Module):
         warped_flat = warped.view(B, 6, H * W)
         free_lin = (rr_free * W + rc_free).view(B, -1)
         warped_flat[:, self.CH_FREE].scatter_(1, free_lin, 1.0)
-        # Clear stale door/enemy markers along newly opened sightlines
         warped_flat[:, self.CH_DOOR].scatter_(1, free_lin, 0.0)
         warped_flat[:, self.CH_LOCKED].scatter_(1, free_lin, 0.0)
 
-        # 4. Splat ray hit endpoints by hit_type (1=wall, 2=door, 3=locked_door, 4=enemy, 5=item)
         hit_f = dist_units * self.ray_cos.unsqueeze(0)
         hit_l = dist_units * self.ray_sin.unsqueeze(0)
         hit_r = torch.floor(H * 0.5 - hit_f / self.cell_size).long()
         hit_c = torch.floor(W * 0.5 - hit_l / self.cell_size).long()
         in_bounds = (hit_r >= 0) & (hit_r < H) & (hit_c >= 0) & (hit_c < W) & (ray_hit_type > 0)
-        hit_r_clamped = hit_r.clamp(0, H - 1)
-        hit_c_clamped = hit_c.clamp(0, W - 1)
-        hit_lin = hit_r_clamped * W + hit_c_clamped  # (B, 64)
+        hit_lin = hit_r.clamp(0, H - 1) * W + hit_c.clamp(0, W - 1)
 
-        type_to_ch = (
-            (1, self.CH_WALL),
-            (2, self.CH_DOOR),
-            (3, self.CH_LOCKED),
-            (5, self.CH_ITEM),
-            (4, self.CH_ENEMY),
-        )
-        for ray_t, ch in type_to_ch:
+        for ray_t, ch in ((1, self.CH_WALL), (2, self.CH_DOOR), (3, self.CH_LOCKED), (5, self.CH_ITEM), (4, self.CH_ENEMY)):
             m = in_bounds & (ray_hit_type == ray_t)
             if m.any():
                 b_i, k_i = torch.nonzero(m, as_tuple=True)
                 warped_flat[b_i, ch, hit_lin[b_i, k_i]] = 1.0
 
-        # 5. Also splat visible keycards (type 9) & enemies (types 1,2,3) beyond ray/in-FOV
         if ent_features is not None and ent_type is not None and ent_mask is not None:
             valid = ent_mask > 0.5
             edist = ent_features[..., 0] * RAY_RANGE
-            esin = ent_features[..., 1]
-            ecos = ent_features[..., 2]
-            ef = edist * ecos
-            el = edist * esin
+            ef = edist * ent_features[..., 2]
+            el = edist * ent_features[..., 1]
             er = torch.floor(H * 0.5 - ef / self.cell_size).long()
             ec = torch.floor(W * 0.5 - el / self.cell_size).long()
             eb = valid & (er >= 0) & (er < H) & (ec >= 0) & (ec < W)
@@ -342,19 +376,17 @@ class SpatialGridMemory(nn.Module):
             is_key_or_pickup = eb & (ent_type >= 5) & (ent_type <= 9)
             if is_key_or_pickup.any():
                 b_i, e_i = torch.nonzero(is_key_or_pickup, as_tuple=True)
-                # Keycards get full 1.0 intensity, other pickups 0.7
                 val = torch.where(ent_type[b_i, e_i] == 9, 1.0, 0.7)
                 warped_flat[b_i, self.CH_ITEM, er[b_i, e_i] * W + ec[b_i, e_i]] = val
 
         return warped.clamp(0.0, 1.0)
 
     def forward(self, grid: torch.Tensor) -> torch.Tensor:
-        feat = self.cnn(grid).flatten(1)
-        return self.proj(feat)
+        return self.proj(self.cnn(grid).flatten(1))
 
 
 class RayMemNet(nn.Module):
-    """Recurrent spatial-memory actor-critic with auxiliary landmark prediction."""
+    """Recurrent spatial-memory actor-critic with factored policy & auxiliary landmark prediction."""
 
     def __init__(self, cfg: RayMemConfig | None = None):
         super().__init__()
@@ -380,17 +412,17 @@ class RayMemNet(nn.Module):
         self.fused_dim = fused_dim
         self.gru = nn.GRU(fused_dim, c.gru_hidden_dim, batch_first=True)
 
+        out_logits = ACTION_LOGIT_DIM if c.factored_policy else ACTION_DIM
         self.policy_head = nn.Sequential(
             nn.Linear(c.gru_hidden_dim, 128),
             nn.SiLU(),
-            nn.Linear(128, ACTION_DIM),
+            nn.Linear(128, out_logits),
         )
         self.value_head = nn.Sequential(
             nn.Linear(c.gru_hidden_dim, 128),
             nn.SiLU(),
             nn.Linear(128, 1),
         )
-        # Auxiliary predictions: [keycard_seen, locked_door_seen]
         self.aux_head = nn.Sequential(
             nn.Linear(c.gru_hidden_dim, 64),
             nn.SiLU(),
@@ -407,6 +439,11 @@ class RayMemNet(nn.Module):
                 nn.init.orthogonal_(param)
             elif "bias" in name:
                 nn.init.zeros_(param)
+
+    def make_dist(self, logits: torch.Tensor, temperature: float = 1.0):
+        if self.cfg.factored_policy:
+            return FactoredActionDist(logits, temperature=temperature)
+        return torch.distributions.Bernoulli(logits=logits / temperature)
 
     def init_state(self, batch_size: int, device: torch.device) -> dict[str, torch.Tensor]:
         state = {
@@ -437,10 +474,6 @@ class RayMemNet(nn.Module):
         obs: dict[str, torch.Tensor],
         state: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Single-step forward pass for rollout or evaluation.
-
-        Returns: (logits, value, aux_logits, fused_features, next_state)
-        """
         next_grid = None
         if self.grid_mem is not None:
             next_grid = self.grid_mem.update_grid(
@@ -453,7 +486,7 @@ class RayMemNet(nn.Module):
                 obs["ent_type"],
                 obs["ent_mask"],
             )
-        fused = self.encode_obs(obs, state["prev_action"], next_grid)  # (B, D)
+        fused = self.encode_obs(obs, state["prev_action"], next_grid)
         gru_out, next_h = self.gru(fused.unsqueeze(1), state["h"])
         latent = gru_out.squeeze(1)
 
@@ -463,7 +496,7 @@ class RayMemNet(nn.Module):
 
         next_state = {
             "h": next_h,
-            "prev_action": state["prev_action"],  # caller updates prev_action after sampling
+            "prev_action": state["prev_action"],
         }
         if next_grid is not None:
             next_state["grid"] = next_grid
@@ -477,17 +510,6 @@ class RayMemNet(nn.Module):
         done_seq: torch.Tensor,
         grid_seq: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sequence forward pass for recurrent PPO minibatch updates.
-
-        Args:
-            obs_seq: each tensor has shape (B, T, ...)
-            prev_action_seq: (B, T, 9)
-            init_h: (1, B, H)
-            done_seq: (B, T) float/bool indicating episode reset BEFORE step t (1.0 if new episode)
-            grid_seq: (B, T, C, 32, 32) precomputed grids (when use_grid=True)
-        Returns:
-            logits: (B, T, 9), values: (B, T), aux_logits: (B, T, 2), fused: (B, T, D)
-        """
         B, T = prev_action_seq.shape[:2]
         flat_obs = {k: v.reshape(B * T, *v.shape[2:]) for k, v in obs_seq.items()}
         flat_prev = prev_action_seq.reshape(B * T, ACTION_DIM)
@@ -495,7 +517,6 @@ class RayMemNet(nn.Module):
 
         fused = self.encode_obs(flat_obs, flat_prev, flat_grid).view(B, T, -1)
 
-        # Unroll GRU while masking hidden state at episode resets
         h = init_h
         if not done_seq.any():
             latents, _ = self.gru(fused, h)
@@ -509,7 +530,7 @@ class RayMemNet(nn.Module):
             latents = torch.cat(outputs, dim=1)
 
         lat_flat = latents.reshape(B * T, -1)
-        logits = self.policy_head(lat_flat).view(B, T, ACTION_DIM)
+        logits = self.policy_head(lat_flat).view(B, T, -1)
         values = self.value_head(lat_flat).view(B, T)
         aux_logits = self.aux_head(lat_flat).view(B, T, 2)
         return logits, values, aux_logits, fused
