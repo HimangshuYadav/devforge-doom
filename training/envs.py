@@ -293,30 +293,39 @@ class ShapedDoomWorkerEnv:
                         self._ep_doors += 1
 
         # Discourage spamming USE when no usable door is within actual Doom USE reach (~92 units)
-        # Also penalize trying to open a locked gate without the matching key (i.e. locked door didn't open)!
-        if action[7] == 1 and obs_before is not None:
+        # Also strongly penalize trying to open/camp/shoot a locked gate without the matching key!
+        near_locked_gate = False
+        near_any_door = False
+        if obs_before is not None:
             ht = obs_before["rays"]["hit_type"]
             hd = obs_before["rays"]["distance"]
             near_unlocked = bool(np.any((ht == 2) & (hd < 0.09)))
-            near_locked = bool(np.any((ht == 3) & (hd < 0.09)))
-            if near_locked and not opened_locked_this_step:
-                reward -= 0.08  # trying to open locked gate without matching key
-            elif not near_unlocked and not near_locked:
-                reward -= 0.04  # USE spam away from doors
+            near_locked_gate = bool(np.any((ht == 3) & (hd < 0.09)))
+            near_any_door = near_unlocked or near_locked_gate
+            if action[7] == 1:
+                if near_locked_gate and not opened_locked_this_step:
+                    reward -= 0.12  # trying to open locked gate without matching key
+                elif not near_any_door:
+                    reward -= 0.04  # USE spam away from doors
 
-        # Discourage blind wall-shooting, pointless weapon switching, backward wandering, and turn jitter
+        # Discourage shooting doors/walls, pointless weapon switching, backward wandering, and turn jitter
         enemy_in_fov = False
         if obs_before is not None:
             em = obs_before["visible_entities"]["mask"] > 0
             et = obs_before["visible_entities"]["entity_type"][em]
             enemy_in_fov = bool(np.any(((et >= 1) & (et <= 3)) | (et == 10)))
             if action[6] == 1 and not enemy_in_fov:
-                reward -= 0.02   # was 0.015
+                # Shooting at a locked/normal door is useless — penalize -0.08 vs -0.04 for blind wall shot
+                reward -= 0.08 if near_any_door else 0.04
             if action[8] == 1 and obs_before["vitals"][3] > 0:
                 reward -= 0.02
             # Only penalise BACK when no enemy seen AND health is above 40 (earlier retreat allowed)
             if not enemy_in_fov and action[1] == 1 and self._prev_hp > 40.0:
                 reward -= 0.02
+
+        moved_now = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
+        if near_locked_gate and not opened_locked_this_step and moved_now < 4.0 and not enemy_in_fov:
+            reward -= 0.10  # discourage camping in front of an unopened locked gate
 
         turn_now = 1 if (action[4] == 1 and action[5] == 0) else (-1 if (action[5] == 1 and action[4] == 0) else 0)
         if not enemy_in_fov and turn_now != 0 and turn_now == -self._prev_turn:
