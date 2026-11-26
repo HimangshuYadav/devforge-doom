@@ -42,7 +42,7 @@ class DoomAgent:
         self.model.load_state_dict(payload["state_dict"])
         self.model.eval()
 
-        self.temperature = float(payload.get("temperature", 0.85))
+        self.temperature = float(payload.get("temperature", 0.50))
         self.rng_gen = torch.Generator(device="cpu")
         self.rng_gen.manual_seed(0)
 

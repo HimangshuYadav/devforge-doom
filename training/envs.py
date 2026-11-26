@@ -69,7 +69,7 @@ class ShapedDoomWorkerEnv:
         self._prev_bfs_dist: float | None = None
         self._prev_hp: float = 100.0
         self._exit_sighted: bool = False
-        self._low_hp_steps: int = 0
+        self._prev_turn: int = 0
 
     def set_stage(self, stage: CurriculumStage, map_pool: dict[int, list[tuple[str, str]]] | None = None) -> None:
         self.stage = stage
@@ -173,7 +173,7 @@ class ShapedDoomWorkerEnv:
         self._saw_locked_ep = False
         self._prev_hp = float(st.get("health", 100.0))
         self._exit_sighted = False
-        self._low_hp_steps = 0
+        self._prev_turn = 0
 
         aux = self._update_aux_targets(obs)
         return _extract_compact_obs(obs), aux
@@ -186,13 +186,13 @@ class ShapedDoomWorkerEnv:
         prev = self._prev_state
         dmg_dealt_now = self._read_damage_dealt()
 
-        reward = -0.003  # small time penalty
+        reward = -0.012  # step urgency penalty
         self._ep_steps += 1
 
         # Exit & death
         if st["exit_reached"]:
             rem_frac = max(0.0, 1.0 - st["tic"] / max(1, st["episode_ticks"]))
-            reward += 10.0 + 2.0 * rem_frac
+            reward += 12.0 + 3.0 * rem_frac
         elif st["dead"]:
             reward -= 3.0
 
@@ -224,15 +224,16 @@ class ShapedDoomWorkerEnv:
                         reward += 1.0
                         self._ep_doors += 1
 
-        # Discourage spamming USE when no closed door is nearby
+        # Discourage spamming USE when no closed door is within actual Doom USE reach (~92 units)
         if action[7] == 1 and obs_before is not None:
             ht = obs_before["rays"]["hit_type"]
             hd = obs_before["rays"]["distance"]
-            near_door = bool(np.any(((ht == 2) | (ht == 3)) & (hd < 0.25)))
+            near_door = bool(np.any(((ht == 2) | (ht == 3)) & (hd < 0.09)))
             if not near_door:
-                reward -= 0.015
+                reward -= 0.025
 
-        # Discourage blind wall-shooting and pointless weapon switching
+        # Discourage blind wall-shooting, pointless weapon switching, backward wandering, and turn jitter
+        enemy_in_fov = False
         if obs_before is not None:
             em = obs_before["visible_entities"]["mask"] > 0
             et = obs_before["visible_entities"]["entity_type"][em]
@@ -241,6 +242,13 @@ class ShapedDoomWorkerEnv:
                 reward -= 0.015
             if action[8] == 1 and obs_before["vitals"][3] > 0:
                 reward -= 0.02
+            if not enemy_in_fov and action[1] == 1:
+                reward -= 0.02
+
+        turn_now = 1 if (action[4] == 1 and action[5] == 0) else (-1 if (action[5] == 1 and action[4] == 0) else 0)
+        if not enemy_in_fov and turn_now != 0 and turn_now == -self._prev_turn:
+            reward -= 0.025
+        self._prev_turn = turn_now
 
         # Combat: kills & damage dealt & damage taken
         dkills = max(0, st["kills"] - prev["kills"])
@@ -253,22 +261,6 @@ class ShapedDoomWorkerEnv:
         ddmg_taken = max(0.0, st["damage_taken"] - prev["damage_taken"])
         if ddmg_taken > 0:
             reward -= min(2.0, 0.02 * ddmg_taken)
-
-        # --- FIX 2: Health/dodge shaping ---
-        # Track low-HP steps: if agent keeps taking damage while standing still, penalise
-        cur_hp = float(st.get("health", 100.0))
-        if ddmg_taken > 10.0:
-            # Heavy hit while not strafing → strong incentive to have been moving
-            moved_now = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
-            if moved_now < 4.0:
-                reward -= 0.3   # "you should have been strafing"
-            self._low_hp_steps = min(self._low_hp_steps + 3, 20)
-        elif cur_hp > self._prev_hp:
-            self._low_hp_steps = max(0, self._low_hp_steps - 1)
-        # Persistent low-HP penalty: motivates flee/retreat
-        if cur_hp < 30.0 and not done:
-            reward -= 0.04
-        self._prev_hp = cur_hp
 
         # Exploration count bonus (first visit to 64x64 cell)
         cell = (int(math.floor(st["x"] / 64.0)), int(math.floor(st["y"] / 64.0)))
