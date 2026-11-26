@@ -218,8 +218,14 @@ class ShapedDoomWorkerEnv:
         hp_now = float(st["health"])
         dhealth = max(0.0, hp_now - self._prev_hp)
         if dhealth > 0.0:
-            hp_mult = 0.15 if self._prev_hp < 50.0 else 0.10
-            reward += min(4.0, hp_mult * dhealth)
+            # Bigger reward when critically injured: +0.25/hp at <30, +0.18 at <60, +0.10 above
+            if self._prev_hp < 30.0:
+                hp_mult = 0.25
+            elif self._prev_hp < 60.0:
+                hp_mult = 0.18
+            else:
+                hp_mult = 0.10
+            reward += min(5.0, hp_mult * dhealth)
             self._prev_health_dist = None
 
         armor_now = float(obs["vitals"][1])
@@ -255,11 +261,12 @@ class ShapedDoomWorkerEnv:
                 self._prev_key_dist = None
 
             health_mask = etypes == 5
-            if hp_now < 85.0 and np.any(health_mask):
+            # Seek health items whenever below 95 (always worth grabbing), scale approach pull by urgency
+            if np.any(health_mask):
+                hp_urgency = max(1.0, (95.0 - hp_now) / 30.0)  # 1.0 at 65hp → 3.0 at ≤5hp
                 cur_hdist = float(np.min(efeats[health_mask, 0]))
-                if self._prev_health_dist is not None:
-                    # *8.0 gives +0.50/cell toward medkit when injured, beating BFS exit pull (+0.40/cell)
-                    reward += 8.0 * float(np.clip(self._prev_health_dist - cur_hdist, -0.15, 0.15))
+                if self._prev_health_dist is not None and hp_now < 95.0:
+                    reward += min(1.2, 8.0 * hp_urgency * float(np.clip(self._prev_health_dist - cur_hdist, -0.15, 0.15)))
                 self._prev_health_dist = cur_hdist
             else:
                 self._prev_health_dist = None
@@ -302,9 +309,9 @@ class ShapedDoomWorkerEnv:
                 reward -= 0.02   # was 0.015
             if action[8] == 1 and obs_before["vitals"][3] > 0:
                 reward -= 0.02
-            # Only penalise BACK when no enemy seen AND health is above 50 (allow tactical retreat)
-            if not enemy_in_fov and action[1] == 1 and self._prev_hp > 50.0:
-                reward -= 0.02   # was 0.015
+            # Only penalise BACK when no enemy seen AND health is above 40 (earlier retreat allowed)
+            if not enemy_in_fov and action[1] == 1 and self._prev_hp > 40.0:
+                reward -= 0.02
 
         turn_now = 1 if (action[4] == 1 and action[5] == 0) else (-1 if (action[5] == 1 and action[4] == 0) else 0)
         if not enemy_in_fov and turn_now != 0 and turn_now == -self._prev_turn:
