@@ -151,7 +151,10 @@ class ShapedDoomWorkerEnv:
         self._cur_tier = tier
         self._cur_wad = wad
         self._cur_map = map_name
-        self._env = self._get_env(wad, map_name, self.stage.episode_ticks)
+        # Match evaluation tick limits per tier so T1/T2 learn evaluation-pace urgency
+        tier_ticks = 1400 if tier == 1 else (2100 if tier == 2 else (2800 if tier == 3 else 3500))
+        ep_ticks = min(self.stage.episode_ticks, tier_ticks)
+        self._env = self._get_env(wad, map_name, ep_ticks)
         obs, _ = self._env.reset(seed=self.rng.randint(0, 2**30))
         st = self._env.privileged_state()
 
@@ -205,7 +208,7 @@ class ShapedDoomWorkerEnv:
             rem_frac = max(0.0, 1.0 - st["tic"] / max(1, st["episode_ticks"]))
             reward += 20.0 + 5.0 * rem_frac
         elif st["dead"]:
-            reward -= 3.0
+            reward -= 10.0  # strongly penalize dying so agent never suicide-trades in combat
 
         # Keys picked up
         keys_now = float(np.sum(st["keys"]))
@@ -330,7 +333,11 @@ class ShapedDoomWorkerEnv:
 
         ddmg_taken = max(0.0, st["damage_taken"] - prev["damage_taken"])
         if ddmg_taken > 0:
-            reward -= min(2.0, 0.02 * ddmg_taken)
+            reward -= min(4.0, 0.05 * ddmg_taken)
+
+        # Reward active strafe-dodging during combat when avoiding damage
+        if enemy_in_fov and (action[2] == 1 or action[3] == 1) and ddmg_taken == 0:
+            reward += 0.02
 
         # Exploration count bonus (first visit to 64x64 cell); halved once map is well-explored (>25 cells)
         cell = (int(math.floor(st["x"] / 64.0)), int(math.floor(st["y"] / 64.0)))

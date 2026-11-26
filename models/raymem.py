@@ -333,6 +333,7 @@ class SpatialGridMemory(nn.Module):
 
         center = H // 2
         warped[:, self.CH_FREE, center - 1 : center + 1, center - 1 : center + 1] = 1.0
+        warped[:, self.CH_ITEM, center - 1 : center + 1, center - 1 : center + 1] = 0.0
 
         dist_units = ray_distance * RAY_RANGE
         r_steps = dist_units.unsqueeze(-1) * self.free_fracs.view(1, 1, -1)
@@ -345,6 +346,7 @@ class SpatialGridMemory(nn.Module):
         warped_flat[:, self.CH_FREE].scatter_(1, free_lin, 1.0)
         warped_flat[:, self.CH_DOOR].scatter_(1, free_lin, 0.0)
         warped_flat[:, self.CH_LOCKED].scatter_(1, free_lin, 0.0)
+        warped_flat[:, self.CH_ITEM].scatter_(1, free_lin, 0.0)
 
         hit_f = dist_units * self.ray_cos.unsqueeze(0)
         hit_l = dist_units * self.ray_sin.unsqueeze(0)
