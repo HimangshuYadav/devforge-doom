@@ -194,7 +194,10 @@ class ShapedDoomWorkerEnv:
         prev = self._prev_state
         dmg_dealt_now = self._read_damage_dealt()
 
-        reward = -0.006  # moderate step penalty (was -0.012, too aggressive caused reward collapse)
+        time_frac = float(st["tic"]) / max(1, st["episode_ticks"])  # 0.0 → 1.0 over episode
+        # Progressive step penalty: starts mild, ramps to 2.5× at end → urgency to exit
+        step_penalty = -(0.006 + 0.009 * time_frac)
+        reward = step_penalty
         self._ep_steps += 1
 
         # Exit & death
@@ -320,29 +323,29 @@ class ShapedDoomWorkerEnv:
         if ddmg_taken > 0:
             reward -= min(2.0, 0.02 * ddmg_taken)
 
-        # Exploration count bonus (first visit to 64x64 cell)
+        # Exploration count bonus (first visit to 64x64 cell); halved once map is well-explored (>25 cells)
         cell = (int(math.floor(st["x"] / 64.0)), int(math.floor(st["y"] / 64.0)))
         if cell not in self._visited_cells:
             self._visited_cells.add(cell)
-            reward += self.stage.count_bonus
+            cell_bonus = self.stage.count_bonus if len(self._visited_cells) <= 25 else self.stage.count_bonus * 0.3
+            reward += cell_bonus
 
         # Idling / spinning-in-place penalty (always applies regardless of ATTACK)
         moved = math.hypot(st["x"] - prev["x"], st["y"] - prev["y"])
         if moved < 4.0:
             reward -= 0.04  # was 0.025: stronger idle discouragement → fewer wasted steps
 
-        # --- FIX 3: Stronger BFS exit-seeking (0.22→0.40 weight) ---
-        # BFS now guides toward the active subgoal (key if needed, else exit),
-        # always enabled even when key count changes (new subgoal immediately usable).
+        # --- BFS exit-seeking with time-scaled weight ---
+        # BFS weight ramps from 0.40 → 0.65 in the second half of the episode.
+        # This overrides the exploration drive once the agent has seen most of the map.
+        bfs_weight = 0.40 + 0.25 * max(0.0, 2.0 * time_frac - 1.0)
         cur_bfs_dist = self._lookup_subgoal_dist(self._cur_wad, self._cur_map, st)
         if cur_bfs_dist is not None and self._prev_bfs_dist is not None:
-            # Allow shaping across key pickup (prev_dist resets on key gain)
             if keys_now > keys_prev:
-                # Key just picked up: new subgoal is now exit — reset distance baseline
                 self._prev_bfs_dist = cur_bfs_dist
             else:
                 delta_bfs = np.clip(self._prev_bfs_dist - cur_bfs_dist, -2.0, 2.0)
-                reward += 0.40 * float(delta_bfs)
+                reward += bfs_weight * float(delta_bfs)
         if not self._exit_sighted and cur_bfs_dist is not None and cur_bfs_dist <= 2.0:
             if self._cur_tier <= 2 or keys_now > 0:
                 self._exit_sighted = True
