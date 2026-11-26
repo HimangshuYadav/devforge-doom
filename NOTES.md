@@ -79,3 +79,10 @@ Contract version observed: `1.0.0-draft` (`doom_env.CONTRACT_VERSION`).
   - Depth CNN skipped after verifying ray+entity+vitals+grid already achieve <0.6 ms/step and avoid rendering overhead (`render_buffers=False` during training).
 - Built procedural UDMF map generator (`training/mapgen.py`) for Tiers 1–4 + held-out evaluation split (`seed_offset=90000`) + Freedoom2 MAP01-03 inclusion in Tier 4.
 - Built custom recurrent PPO + RND + count-based grid exploration (`training/ppo.py`, `training/envs.py`, `training/curriculum.py`, `training/train.py`, `training/eval.py`).
+
+### Phase 1: Combat & Survival Baseline (`use_grid=False, use_rnd=False`)
+- Trained ~162k steps total (102.4k initial + 59.4k resumed) on Stage 1 (`combat_survival`, `595,422` params, ~335–370 SPS across 8 CPU workers).
+- Rollout trajectory: mean reward improved from `-2.35` (step 20k) to `+8.73` peak (`+5.57` final), exit rate improved from `7.5%` to `72.5%` peak (`52.5%` final), unique cells `9.0 -> 16.5`.
+- Held-out Tier 1 eval: `75.0%–100.0%` exit rate, `12.8–13.8` cells, `0.50–1.50` kills, `56.2–63.2` damage taken.
+- 1-CPU latency: `0.29 ms` mean, `0.36 ms` p95, `0.46 ms` max.
+- Exported `submission/weights/raymem.pt` (2.3 MB via Git LFS).

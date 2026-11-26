@@ -293,6 +293,9 @@ def main():
                     f"ent={train_stats['entropy']:.2f} kl={train_stats['kl']:.4f}"
                 )
 
+            if it % 10 == 0:
+                save_checkpoint(model, ckpt_dir / "live.pt", global_step)
+
             if global_step >= next_eval or it == num_iters:
                 next_eval += args.eval_interval
                 active_tiers = sorted(stage.tier_weights.keys())
