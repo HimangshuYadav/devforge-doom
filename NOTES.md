@@ -96,3 +96,11 @@ Contract version observed: `1.0.0-draft` (`doom_env.CONTRACT_VERSION`).
     - T1 held-out: `75.0%` exit, `22.2` cells, `1.75` kills, `89.2` dmg.
     - T2 held-out: `0.0%` exit, `2.00` doors, `20.0` cells (+26.6%), `1.25` kills, `51.5` dmg (-35.5% damage taken) (`composite=18.13`, +51.8% over no-grid).
 - Diagnosis from Phase 2: policy entropy stayed high (`~5.95 / 6.24`) due to `entropy_start=0.035..0.012` over 9 binary actions, causing overly noisy `USE`/`MOVE` toggling in multi-room corridors. Lowering entropy schedule (`0.010 -> 0.002`) for Phase 2 polish + Phase 3/4.
+
+### Phase 3: Keycard / Locked-Door Curriculum (`phase3_keycard`, 120k steps)
+- Resumed from `phase2_grid_rnd/best.pt` on Stage 3 (`keycard_locked_door`, T1/T2/T3 mix `10%/30%/60%`) with tuned entropy (`0.008 -> 0.0015`).
+- Policy entropy sharpened from `5.86 -> 4.16–4.52`; T2 unique cells rose from `20.0 -> 25.0`, T1 exit stayed `75.0%` (`2.00` kills), T3 held-out reached `22.2` cells / `0.25` keys at 40k (`composite=26.65` at 120k).
+- **Honest gap observed:** T3 `locked_doors_opened = 0.00` and T2/T3 `exit = 0.0%`. Diagnosis:
+  1. High T3 combat mortality (`dmg = 91.5–109.5`) kills the agent before completing full 6-room keycard→locked-door→exit loops.
+  2. Pressing `USE` when no door is nearby or re-closing an opened door wasn't penalized, wasting steps in doorways.
+- Plan for Phase 4: add training-only door-close / useless-USE shaping + first-discovery keycard/locked-door shaping in `training/envs.py`, give start-room survivability pickups in `train_tier3` (keeping `eval_heldout` fixed!), and run full Stage 3→4 gauntlet training.
