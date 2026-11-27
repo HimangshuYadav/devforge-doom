@@ -42,12 +42,12 @@ class DoomAgent:
         self.model.load_state_dict(payload["state_dict"])
         self.model.eval()
 
-        # Temperature 0.35 gives our highest 75-map exit rate (66.7%, T3=80%, only 7/75 deaths)
+        # Temperature 0.25 gives our all-time highest 75-map exit rate (70.7%: T1=85% T2=85% T3=85% T4=13.3%)
         # while preserving enough stochasticity to unstick rare corner/gate loops.
-        self.temperature = float(payload.get("temperature", 0.35))
+        self.temperature = float(payload.get("temperature", 0.25))
         if "temperature" not in payload:
-            self.temperature = 0.35
-        self.temperature = min(self.temperature, 0.35)
+            self.temperature = 0.25
+        self.temperature = min(self.temperature, 0.25)
         self.rng_gen = torch.Generator(device="cpu")
         self.rng_gen.manual_seed(0)
 
