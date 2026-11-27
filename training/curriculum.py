@@ -85,4 +85,15 @@ STAGES: dict[int, CurriculumStage] = {
         entropy_start=0.0025,
         entropy_end=0.0005,
     ),
+    7: CurriculumStage(
+        name="t4_mastery",
+        stage_id=7,
+        tier_weights={1: 0.05, 2: 0.10, 3: 0.15, 4: 0.70},
+        auto_open_doors=False,
+        episode_ticks=3500,
+        rnd_coef=0.015,
+        count_bonus=0.06,
+        entropy_start=0.0025,
+        entropy_end=0.0005,
+    ),
 }

@@ -72,6 +72,7 @@ class ShapedDoomWorkerEnv:
         self._prev_ammo: float = 0.0
         self._prev_key_dist: float | None = None
         self._prev_health_dist: float | None = None
+        self._prev_armor_dist: float | None = None
         self._exit_sighted: bool = False
         self._prev_turn: int = 0
         self._turn_streak: int = 0
@@ -184,6 +185,7 @@ class ShapedDoomWorkerEnv:
         self._prev_ammo = float(np.sum(obs["vitals"][4:8]))
         self._prev_key_dist = None
         self._prev_health_dist = None
+        self._prev_armor_dist = None
         self._exit_sighted = False
         self._prev_turn = 0
         self._turn_streak = 0
@@ -236,7 +238,8 @@ class ShapedDoomWorkerEnv:
         armor_now = float(obs["vitals"][1])
         darmor = max(0.0, armor_now - self._prev_armor)
         if darmor > 0.0:
-            reward += min(3.0, 0.03 * darmor)
+            reward += min(5.0, 0.05 * darmor)
+            self._prev_armor_dist = None
 
         ammo_now = float(np.sum(obs["vitals"][4:8]))
         dammo = max(0.0, ammo_now - self._prev_ammo)
@@ -275,6 +278,15 @@ class ShapedDoomWorkerEnv:
                 self._prev_health_dist = cur_hdist
             else:
                 self._prev_health_dist = None
+
+            armor_mask = etypes == 6
+            if armor_now < 50.0 and np.any(armor_mask):
+                cur_adist = float(np.min(efeats[armor_mask, 0]))
+                if self._prev_armor_dist is not None:
+                    reward += 6.0 * float(np.clip(self._prev_armor_dist - cur_adist, -0.15, 0.15))
+                self._prev_armor_dist = cur_adist
+            else:
+                self._prev_armor_dist = None
 
             if not self._saw_locked_ep and np.any(obs["rays"]["hit_type"] == RAY_LOCKED):
                 self._saw_locked_ep = True
@@ -354,8 +366,9 @@ class ShapedDoomWorkerEnv:
         if enemy_in_fov and (action[2] == 1 or action[3] == 1) and ddmg_taken == 0:
             reward += 0.02
 
-        # Exploration count bonus (first visit to 64x64 cell); keep full bonus up to 50 cells when searching for a key on T3/T4
-        cell_cap = 50 if (self._cur_tier >= 3 and keys_now == 0.0) else 25
+        # Exploration count bonus (first visit to 64x64 cell); keep full bonus up to 50 cells when searching for keys (T3: <1, T4: <2)
+        need_more_keys = (self._cur_tier == 3 and keys_now < 1.0) or (self._cur_tier == 4 and keys_now < 2.0)
+        cell_cap = 50 if need_more_keys else 25
         cell = (int(math.floor(st["x"] / 64.0)), int(math.floor(st["y"] / 64.0)))
         if cell not in self._visited_cells:
             self._visited_cells.add(cell)
